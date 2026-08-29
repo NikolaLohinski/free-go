@@ -149,3 +149,28 @@ func (c *client) GetVPNUserClientConfig(ctx context.Context, login string) (stri
 
 	return string(body), nil
 }
+
+// GetVPNUserWireguardConfig returns the ready-to-use WireGuard client
+// configuration (wg-quick .conf content) for the given user. Unlike the
+// OpenVPN download, the "json" format wraps the plain config text as the
+// JSON-encoded result of a regular API response.
+// Requires the app to have the 'settings' permission.
+func (c *client) GetVPNUserWireguardConfig(ctx context.Context, login string) (config string, err error) {
+	endpoint := fmt.Sprintf("vpn/download_config/%s/%s/json", types.VPNServerIDWireguard, login)
+
+	response, err := c.get(ctx, endpoint, c.withSession(ctx))
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Code == codeVPNUserNotFound {
+			return "", ErrVPNUserNotFound
+		}
+
+		return "", fmt.Errorf("failed to GET %s endpoint: %w", endpoint, err)
+	}
+
+	if err = c.fromGenericResponse(response, &config); err != nil {
+		return "", fmt.Errorf("failed to get VPN user wireguard config from generic response: %w", err)
+	}
+
+	return config, nil
+}
