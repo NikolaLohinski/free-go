@@ -38,6 +38,19 @@ public docs:
 4. Where practical, add a test fixture built from a real captured
    request/response shape, not just a type definition with no coverage.
 
+## Build and test commands
+
+- `go build ./...` and `go vet ./...` are safe and fast.
+- `go test ./client/... ./types/...` is safe and fast — these packages use
+  a mocked HTTP server (`ghttp`), not a live Freebox.
+- Do NOT run `go test ./integration/...` (or a bare `go test ./...`, which
+  includes it) without a live, credentialed Freebox.
+  `integration/suite_test.go` requires `FREEBOX_TOKEN` (plus
+  `FREEBOX_ENDPOINT`/`FREEBOX_VERSION`/`FREEBOX_APP_ID`) and does real
+  network calls against it — it panics immediately if `FREEBOX_TOKEN` is
+  unset, but will attempt real requests (and can hang/time out) if a stale
+  or unrelated value is set in the environment.
+
 ## Supported API version isn't stated anywhere visible
 
 Today the only version signals in this repo are the `latest` default in the
