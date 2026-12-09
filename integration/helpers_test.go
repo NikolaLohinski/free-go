@@ -132,6 +132,13 @@ func waitForSuccessfulFileSystemTask(ctx context.Context, fbClient client.Client
 func startUpload(ctx context.Context, fbClient client.Client, directory, filename string, size int) (io.Writer, func() error, int64) {
 	ginkgo.GinkgoHelper()
 
+	// Registered before the upload starts, so it also runs if FileUploadStart
+	// fails after the Freebox created a task or a partial file. DeferCleanup
+	// is LIFO: this runs after the cleanup registered below.
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		deleteUploadLeftovers(cleanupCtx, fbClient, directory, filename)
+	})
+
 	writer, identifier, err := fbClient.FileUploadStart(ctx, types.FileUploadStartActionInput{
 		Filename: filename,
 		Dirname:  types.Base64Path(directory),
@@ -162,6 +169,43 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 	})
 
 	return writer, closeWriter, identifier
+}
+
+// deleteUploadLeftovers deletes every upload task named filename and the
+// uploaded file directory/filename, if they still exist. filename is always
+// a unique free-go-e2e- name, so nothing else can match.
+func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, directory, filename string) {
+	ginkgo.GinkgoHelper()
+
+	tasks, err := fbClient.ListUploadTasks(ctx)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	for _, task := range tasks {
+		if task.UploadName != filename {
+			continue
+		}
+
+		err := fbClient.DeleteUploadTask(ctx, task.ID)
+		if errors.Is(err, client.ErrTaskNotFound) {
+			continue
+		}
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d of %q", task.ID, filename))
+	}
+
+	path := directory + "/" + filename
+
+	_, err = fbClient.GetFileInfo(ctx, path)
+	if errors.Is(err, client.ErrPathNotFound) {
+		return
+	}
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	removeTask, err := fbClient.RemoveFiles(ctx, []string{path})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to remove uploaded file %q", path))
+
+	defer deleteFileSystemTask(ctx, fbClient, removeTask.ID)
+
+	waitForSuccessfulFileSystemTask(ctx, fbClient, removeTask.ID)
 }
 
 // uploadFile uploads content to directory/filename through the upload

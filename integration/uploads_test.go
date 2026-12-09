@@ -88,15 +88,19 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 				ginkgo.Skip(fmt.Sprintf("CleanUploadTasks is device-wide: set %q to \"true\" only on a Freebox dedicated to these tests", isolatedDeviceEnv))
 			}
 
-			existing, err := fbClient.ListUploadTasks(ctx)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-			if len(existing) > 0 {
-				ginkgo.Skip(fmt.Sprintf("CleanUploadTasks would remove %d upload task(s) not created by this spec", len(existing)))
-			}
-
 			filename := uniqueTestName("clean") + ".txt"
 			identifier := uploadFile(ctx, fbClient, directory, filename, []byte(filename))
+
+			// Checked right before the sweep rather than before the upload,
+			// so a task created by someone else meanwhile is not removed.
+			tasks, err := fbClient.ListUploadTasks(ctx)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			for _, task := range tasks {
+				if task.ID != identifier {
+					ginkgo.Skip(fmt.Sprintf("CleanUploadTasks would remove upload task %d (%q) not created by this spec", task.ID, task.UploadName))
+				}
+			}
 
 			gomega.Expect(fbClient.CleanUploadTasks(ctx)).To(gomega.Succeed())
 
