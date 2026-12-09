@@ -227,6 +227,21 @@ func uploadFile(ctx context.Context, fbClient client.Client, directory, filename
 	return identifier
 }
 
+// listFiles collects every file ListFiles yields at path, stopping at the first error.
+func listFiles(ctx context.Context, fbClient client.Client, path string) ([]types.FileInfo, error) {
+	var files []types.FileInfo
+
+	for file, err := range fbClient.ListFiles(ctx, path) {
+		if err != nil {
+			return files, err
+		}
+
+		files = append(files, file)
+	}
+
+	return files, nil
+}
+
 // randomHex returns n random bytes encoded as a hexadecimal string.
 func randomHex(n int) string {
 	ginkgo.GinkgoHelper()

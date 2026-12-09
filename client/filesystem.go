@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/nikolalohinski/free-go/types"
@@ -59,23 +62,101 @@ func (c *client) RemoveFiles(ctx context.Context, paths []string) (task types.Fi
 	return task, nil
 }
 
-func (c *client) ListFiles(ctx context.Context, path string) (files []types.FileInfo, err error) {
-	base64Path := base64.StdEncoding.EncodeToString([]byte(path))
+// fileListPage is one page of a directory listing (GET /fs/ls/{path}). Since Freebox OS
+// API v15 the listing is a paginated object rather than a bare array of files.
+type fileListPage struct {
+	// Entries are decoded through pointers so a null entry is told apart from an empty object.
+	Entries []*types.FileInfo `json:"entries"`
+	// Cursor is the opaque value to request the next page with; it is absent on the last page.
+	Cursor string `json:"cursor"`
+}
 
-	response, err := c.get(ctx, "fs/ls/"+base64Path, c.withSession(ctx))
+func (c *client) ListFiles(ctx context.Context, path string) iter.Seq2[types.FileInfo, error] {
+	return func(yield func(types.FileInfo, error) bool) {
+		cursor := ""
+		// requested holds every cursor already sent, so a server that hands one back again cannot loop forever.
+		requested := map[string]bool{cursor: true}
+
+		for {
+			if err := ctx.Err(); err != nil {
+				yield(types.FileInfo{}, fmt.Errorf("stopped listing the files at %q: %w", path, err))
+
+				return
+			}
+
+			page, err := c.listFilesPage(ctx, path, cursor)
+			if err != nil {
+				yield(types.FileInfo{}, err)
+
+				return
+			}
+
+			for _, entry := range page.Entries {
+				if !yield(*entry, nil) {
+					return
+				}
+			}
+
+			if page.Cursor == "" {
+				return
+			}
+
+			if requested[page.Cursor] {
+				yield(types.FileInfo{}, fmt.Errorf(
+					"received the already requested cursor %q again in the files listed at %q", page.Cursor, path,
+				))
+
+				return
+			}
+
+			cursor = page.Cursor
+			requested[cursor] = true
+		}
+	}
+}
+
+func (c *client) listFilesPage(ctx context.Context, path, cursor string) (page fileListPage, err error) {
+	endpoint := "fs/ls/" + base64.StdEncoding.EncodeToString([]byte(path))
+	if cursor != "" {
+		endpoint += "?" + url.Values{"cursor": {cursor}}.Encode()
+	}
+
+	response, err := c.get(ctx, endpoint, c.withSession(ctx))
 	if err != nil {
 		if response != nil && response.ErrorCode == pathNotFoundCode {
-			return files, ErrPathNotFound
+			return page, ErrPathNotFound
 		}
 
-		return files, fmt.Errorf("failed to GET fs/ls/%s endpoint: %w", base64Path, err)
+		return page, fmt.Errorf("failed to GET %s endpoint: %w", endpoint, err)
 	}
 
-	if err = c.fromGenericResponse(response, &files); err != nil {
-		return files, fmt.Errorf("failed to get a list of files from a generic response: %w", err)
+	if err = c.fromGenericResponse(response, &page); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return page, fmt.Errorf(
+				"received a JSON %q at %q in the files listed at %q, want an object with an entries array of files: %w",
+				typeErr.Value, typeErr.Field, path, err,
+			)
+		}
+
+		return page, fmt.Errorf("failed to get a list of files from a generic response: %w", err)
 	}
 
-	return files, nil
+	// encoding/json leaves Entries nil only when it is missing or null; [] decodes to an empty slice.
+	if page.Entries == nil {
+		return page, fmt.Errorf("received no entries array in the files listed at %q", path)
+	}
+
+	for index, entry := range page.Entries {
+		if entry == nil {
+			return page, fmt.Errorf(
+				"received a JSON %q at %q in the files listed at %q, want an object with an entries array of files",
+				"null", fmt.Sprintf("entries.%d", index), path,
+			)
+		}
+	}
+
+	return page, nil
 }
 
 func (c *client) UpdateFileSystemTask(ctx context.Context, identifier int64, payload types.FileSytemTaskUpdate) (task types.FileSystemTask, err error) {

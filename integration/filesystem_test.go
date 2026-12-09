@@ -42,7 +42,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 
 	ginkgo.Context("listing and reading files", func() {
 		ginkgo.It("should list the scratch directory and download the file content", func(ctx ginkgo.SpecContext) {
-			files, err := fbClient.ListFiles(ctx, directory)
+			files, err := listFiles(ctx, fbClient, directory)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(files).To(gomega.ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
 				"Name":      gomega.Equal(filename),
@@ -56,8 +56,25 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 			gomega.Expect(io.ReadAll(file.Content)).To(gomega.Equal(content))
 		})
 
+		ginkgo.It("should list every file of the scratch directory", func(ctx ginkgo.SpecContext) {
+			expected := []string{filename}
+			for _, suffix := range []string{"list-2", "list-3"} {
+				name := uniqueTestName(suffix) + ".txt"
+				uploadFile(ctx, fbClient, directory, name, []byte(name+"\n"))
+				expected = append(expected, name)
+			}
+
+			files, err := listFiles(ctx, fbClient, directory)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to list %q", directory))
+			names := make([]string, 0, len(files))
+			for _, file := range files {
+				names = append(names, file.Name)
+			}
+			gomega.Expect(names).To(gomega.ConsistOf(expected))
+		})
+
 		ginkgo.It("should return ErrPathNotFound when listing a missing directory", func(ctx ginkgo.SpecContext) {
-			_, err := fbClient.ListFiles(ctx, directory+"/"+uniqueTestName("missing"))
+			_, err := listFiles(ctx, fbClient, directory+"/"+uniqueTestName("missing"))
 			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
 		})
 	})

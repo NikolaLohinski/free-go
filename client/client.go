@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -74,7 +75,13 @@ type Client interface {
 	AddHashFileTask(ctx context.Context, payload types.HashPayload) (task types.FileSystemTask, err error)
 	GetHashResult(ctx context.Context, identifier int64) (result string, err error)
 	GetFile(ctx context.Context, path string) (result types.File, err error)
-	ListFiles(ctx context.Context, path string) (files []types.FileInfo, err error)
+	// ListFiles iterates over the files at path. It requests the listing one page at a time, at the
+	// Freebox's default page size, and follows the cursor of each page until a page comes back without one.
+	// No more pages are requested once the caller breaks out of the loop. The context is checked before
+	// every page request; the first error, such as ErrPathNotFound or a canceled context, is yielded once
+	// with a zero FileInfo and ends the iteration. A page whose cursor was already requested also ends the
+	// iteration with an error, without requesting it again.
+	ListFiles(ctx context.Context, path string) iter.Seq2[types.FileInfo, error]
 	MoveFiles(ctx context.Context, sources []string, destination string, mode types.FileMoveMode) (result types.FileSystemTask, err error)
 	CopyFiles(ctx context.Context, sources []string, destination string, mode types.FileCopyMode) (result types.FileSystemTask, err error)
 	ExtractFile(ctx context.Context, payload types.ExtractFilePayload) (task types.FileSystemTask, err error)
