@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strconv"
@@ -75,19 +76,53 @@ var _ = Describe("virtual machines", Ordered, func() {
 			})
 			Expect(err).To(BeNil())
 
-			// register for state change, and stop listening once the spec is over
+			// register for state change, and stop listening once the spec is over;
+			// like the events spec, a stalled registration fails after a timeout
+			// instead of hanging the spec
+			type listenResult struct {
+				stream chan types.Event
+				err    error
+			}
 			listenCtx, stopListening := context.WithCancel(ctx)
-			eventStream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
-				{
-					Source: "vm",
-					Name:   "state_changed",
-				},
-			})
-			Expect(err).To(BeNil())
+			DeferCleanup(stopListening)
+			listenCh := make(chan listenResult, 1)
+			go func() {
+				defer GinkgoRecover()
+
+				stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
+					{
+						Source: "vm",
+						Name:   "state_changed",
+					},
+				})
+				listenCh <- listenResult{stream: stream, err: err}
+			}()
+			var listened listenResult
+			Eventually(listenCh, "10s").Should(Receive(&listened))
+			Expect(listened.err).To(BeNil())
+			eventStream := listened.stream
 			DeferCleanup(func() {
 				stopListening()
-				// Each BeClosed poll reads one pending event, draining those sent while the listener shuts down.
-				Eventually(eventStream, "10s").Should(BeClosed())
+				// Drain the events sent while the listener shuts down without
+				// losing any, until the stream is closed.
+				Eventually(func(g Gomega) {
+					for {
+						event, received, closed := pollStream(eventStream)
+						if closed {
+							return
+						}
+						if !received {
+							g.Expect(closed).To(BeTrue(), "waiting for the event stream to close")
+
+							return
+						}
+						if event.Error != nil &&
+							!errors.Is(event.Error, context.Canceled) &&
+							!errors.Is(event.Error, context.DeadlineExceeded) {
+							StopTrying("received an unexpected event error").Wrap(event.Error).Now()
+						}
+					}
+				}, "10s").Should(Succeed())
 			})
 
 			// start the virtual machine
