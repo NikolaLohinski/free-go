@@ -113,11 +113,13 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 
 			// The sweep must have something to remove, or a no-op would pass.
 			// Freebox OS v16 already removes finished upload tasks by itself.
-			if !slices.ContainsFunc(tasks, func(task types.UploadTask) bool {
-				return task.ID == identifier && task.Status == types.UploadTaskStatusDone
-			}) {
+			index := slices.IndexFunc(tasks, func(task types.UploadTask) bool {
+				return task.ID == identifier
+			})
+			if index < 0 {
 				ginkgo.Skip(fmt.Sprintf("the Freebox removed finished upload task %d by itself: CleanUploadTasks has nothing of this spec's to sweep", identifier))
 			}
+			gomega.Expect(tasks[index].Status).To(gomega.Equal(types.UploadTaskStatusDone))
 
 			gomega.Expect(fbClient.CleanUploadTasks(ctx)).To(gomega.Succeed())
 
