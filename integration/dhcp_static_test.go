@@ -100,18 +100,19 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 const dhcpLeaseAddressEnv = "FREEBOX_E2E_DHCP_LEASE_IP"
 
 // dhcpLeaseAddress returns the address the static lease spec may reserve.
-// The client exposes no DHCP configuration getter, so the configured pool
-// cannot be read: the operator must provide an address inside the DHCP pool
-// through FREEBOX_E2E_DHCP_LEASE_IP, and the spec is skipped otherwise. The
-// address is then checked against the Freebox itself, every static lease and
-// every address the LAN browser knows (which includes dynamic lease holders;
-// the client exposes no dynamic lease list).
+//
+// Accepted scope exception: client.Client exposes no DHCP pool or dynamic
+// lease read, so the spec cannot discover a free address itself. By setting
+// FREEBOX_E2E_DHCP_LEASE_IP the operator asserts that the address is inside
+// the DHCP pool and unused; the spec is skipped otherwise. The checks below
+// only catch the conflicts the client can see: the Freebox address, every
+// static lease and every address the LAN browser knows.
 func dhcpLeaseAddress(ctx context.Context, fbClient client.Client) string {
 	ginkgo.GinkgoHelper()
 
 	value, ok := os.LookupEnv(dhcpLeaseAddressEnv)
 	if !ok || value == "" {
-		ginkgo.Skip(fmt.Sprintf("the DHCP pool cannot be read through the client: set %q to an unused address inside the DHCP pool to run this spec", dhcpLeaseAddressEnv))
+		ginkgo.Skip(fmt.Sprintf("the DHCP pool and dynamic leases cannot be read through the client: set %q to an address you assert is inside the DHCP pool and unused to run this spec", dhcpLeaseAddressEnv))
 	}
 
 	address := net.ParseIP(value).To4()

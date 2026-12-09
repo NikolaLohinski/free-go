@@ -345,7 +345,7 @@ New specs that write to the Freebox carry the `mutating` label plus one of:
 These labeled specs are skipped unless `FREEBOX_E2E_ALLOW_WRITES=true` is set.
 
 Some writes stay skipped unless explicitly enabled:
-* `FREEBOX_E2E_DHCP_LEASE_IP`: an unused address inside the DHCP pool, required by the static lease spec ;
+* `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
 * `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
 * `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the device-wide upload task cleanup.
 
