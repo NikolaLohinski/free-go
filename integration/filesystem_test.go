@@ -65,9 +65,10 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 				Path:     types.Base64Path(filePath),
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(task.Type).To(gomega.Equal(types.FileTaskTypeHash))
+			deferDeleteFileSystemTask(fbClient, task.ID)
 
-			runFileSystemTask(ctx, fbClient, task)
+			gomega.Expect(task.Type).To(gomega.Equal(types.FileTaskTypeHash))
+			waitForSuccessfulFileSystemTask(ctx, fbClient, task.ID)
 
 			expected := sha256.Sum256(content)
 			hash, err := fbClient.GetHashResult(ctx, task.ID)
@@ -78,19 +79,22 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 
 	ginkgo.Context("copying, moving and removing files", func() {
 		ginkgo.It("should copy then move the file into new directories and remove the copy", func(ctx ginkgo.SpecContext) {
-			copyDirectory, err := fbClient.CreateDirectory(ctx, directory, "copy")
+			copyDirectoryName := uniqueTestName("copy")
+			copyDirectory, err := fbClient.CreateDirectory(ctx, directory, copyDirectoryName)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			_, err = fbClient.CreateDirectory(ctx, directory, "copy")
+			_, err = fbClient.CreateDirectory(ctx, directory, copyDirectoryName)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrDestinationConflict))
 
-			moveDirectory, err := fbClient.CreateDirectory(ctx, directory, "move")
+			moveDirectory, err := fbClient.CreateDirectory(ctx, directory, uniqueTestName("move"))
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 			copyTask, err := fbClient.CopyFiles(ctx, []string{filePath}, copyDirectory, types.FileCopyModeOverwrite)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			deferDeleteFileSystemTask(fbClient, copyTask.ID)
+
 			gomega.Expect(copyTask.Type).To(gomega.Equal(types.FileTaskTypeCopy))
-			runFileSystemTask(ctx, fbClient, copyTask)
+			waitForSuccessfulFileSystemTask(ctx, fbClient, copyTask.ID)
 
 			copied, err := fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -98,8 +102,10 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 
 			moveTask, err := fbClient.MoveFiles(ctx, []string{filePath}, moveDirectory, types.FileMoveModeOverwrite)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			deferDeleteFileSystemTask(fbClient, moveTask.ID)
+
 			gomega.Expect(moveTask.Type).To(gomega.Equal(types.FileTaskTypeMove))
-			runFileSystemTask(ctx, fbClient, moveTask)
+			waitForSuccessfulFileSystemTask(ctx, fbClient, moveTask.ID)
 
 			_, err = fbClient.GetFileInfo(ctx, filePath)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
@@ -109,8 +115,10 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 
 			removeTask, err := fbClient.RemoveFiles(ctx, []string{copyDirectory + "/" + filename})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			deferDeleteFileSystemTask(fbClient, removeTask.ID)
+
 			gomega.Expect(removeTask.Type).To(gomega.Equal(types.FileTaskTypeRemove))
-			runFileSystemTask(ctx, fbClient, removeTask)
+			waitForSuccessfulFileSystemTask(ctx, fbClient, removeTask.ID)
 
 			_, err = fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
@@ -124,6 +132,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 				Path:     types.Base64Path(filePath),
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			deferDeleteFileSystemTask(fbClient, task.ID)
 
 			tasks, err := fbClient.ListFileSystemTasks(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())

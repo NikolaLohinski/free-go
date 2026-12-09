@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -20,6 +22,13 @@ const (
 	taskTimeout      = 60 * time.Second
 	taskPollInterval = 500 * time.Millisecond
 )
+
+// envOptIn reports whether the given environment variable is set to "true".
+// Specs whose safety cannot be established through the API stay skipped
+// unless the operator explicitly opts in.
+func envOptIn(name string) bool {
+	return os.Getenv(name) == "true"
+}
 
 // createScratchDirectory creates a uniquely named directory under the
 // configured root and removes it (and everything created inside it) once the
@@ -34,12 +43,38 @@ func createScratchDirectory(ctx context.Context, fbClient client.Client, suffix 
 		removeTask, err := fbClient.RemoveFiles(cleanupCtx, []string{directory})
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to remove scratch directory %q", directory))
 
+		// Deferred so the removal task is deleted even if waiting for it fails.
+		defer deleteFileSystemTask(cleanupCtx, fbClient, removeTask.ID)
+
 		finished := waitForFileSystemTask(cleanupCtx, fbClient, removeTask.ID)
 		gomega.Expect(finished.State).To(gomega.Equal(types.FileTaskStateDone), fmt.Sprintf("removal of scratch directory %q failed with %q", directory, finished.Error))
-		gomega.Expect(fbClient.DeleteFileSystemTask(cleanupCtx, removeTask.ID)).To(gomega.Succeed())
 	})
 
 	return directory
+}
+
+// deferDeleteFileSystemTask registers the deletion of a filesystem task. Call
+// it right after the task is created, before any assertion on it.
+func deferDeleteFileSystemTask(fbClient client.Client, identifier int64) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		deleteFileSystemTask(cleanupCtx, fbClient, identifier)
+	})
+}
+
+// deleteFileSystemTask deletes a filesystem task; a task already deleted by
+// the spec is not an error.
+func deleteFileSystemTask(ctx context.Context, fbClient client.Client, identifier int64) {
+	ginkgo.GinkgoHelper()
+
+	err := fbClient.DeleteFileSystemTask(ctx, identifier)
+	if err == nil {
+		return
+	}
+
+	_, getErr := fbClient.GetFileSystemTask(ctx, identifier)
+	gomega.Expect(getErr).To(gomega.MatchError(client.ErrTaskNotFound), fmt.Sprintf("failed to delete filesystem task %d: %v", identifier, err))
 }
 
 // waitForFileSystemTask polls a filesystem task until it is either done or
@@ -62,23 +97,55 @@ func waitForFileSystemTask(ctx context.Context, fbClient client.Client, identifi
 	return task
 }
 
-// runFileSystemTask waits for a filesystem task to complete successfully and
-// deletes it from the task list once the spec is over.
-func runFileSystemTask(ctx context.Context, fbClient client.Client, task types.FileSystemTask) types.FileSystemTask {
+// waitForSuccessfulFileSystemTask waits for a filesystem task to complete and
+// fails the spec if it did not succeed. Its deletion must already be
+// registered with deferDeleteFileSystemTask.
+func waitForSuccessfulFileSystemTask(ctx context.Context, fbClient client.Client, identifier int64) types.FileSystemTask {
 	ginkgo.GinkgoHelper()
 
+	finished := waitForFileSystemTask(ctx, fbClient, identifier)
+	gomega.Expect(finished.State).To(gomega.Equal(types.FileTaskStateDone), fmt.Sprintf("filesystem task %d failed with %q", identifier, finished.Error))
+
+	return finished
+}
+
+// startUpload opens an upload of size bytes to directory/filename. Once the
+// spec is over, the writer is closed first if the spec did not close it
+// (which cancels an incomplete upload), then the upload task is deleted.
+// The returned close function must be used instead of writer.Close().
+func startUpload(ctx context.Context, fbClient client.Client, directory, filename string, size int) (io.Writer, func() error, int64) {
+	ginkgo.GinkgoHelper()
+
+	writer, identifier, err := fbClient.FileUploadStart(ctx, types.FileUploadStartActionInput{
+		Filename: filename,
+		Dirname:  types.Base64Path(directory),
+		Force:    types.FileUploadStartActionForceOverwrite,
+		Size:     size,
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	closed := false
+	closeWriter := func() error {
+		closed = true
+
+		return writer.Close()
+	}
+
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		err := fbClient.DeleteFileSystemTask(cleanupCtx, task.ID)
+		if !closed {
+			// The upload may already be canceled server-side; only the
+			// websocket teardown matters here.
+			_ = writer.Close()
+		}
+
+		err := fbClient.DeleteUploadTask(cleanupCtx, identifier)
 		if errors.Is(err, client.ErrTaskNotFound) {
 			return
 		}
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete filesystem task %d", task.ID))
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d", identifier))
 	})
 
-	finished := waitForFileSystemTask(ctx, fbClient, task.ID)
-	gomega.Expect(finished.State).To(gomega.Equal(types.FileTaskStateDone), fmt.Sprintf("filesystem task %d failed with %q", task.ID, finished.Error))
-
-	return finished
+	return writer, closeWriter, identifier
 }
 
 // uploadFile uploads content to directory/filename through the upload
@@ -87,27 +154,12 @@ func runFileSystemTask(ctx context.Context, fbClient client.Client, task types.F
 func uploadFile(ctx context.Context, fbClient client.Client, directory, filename string, content []byte) int64 {
 	ginkgo.GinkgoHelper()
 
-	writer, identifier, err := fbClient.FileUploadStart(ctx, types.FileUploadStartActionInput{
-		Filename: filename,
-		Dirname:  types.Base64Path(directory),
-		Force:    types.FileUploadStartActionForceOverwrite,
-		Size:     len(content),
-	})
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	gomega.Expect(writer).ToNot(gomega.BeNil())
-
-	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		err := fbClient.DeleteUploadTask(cleanupCtx, identifier)
-		if errors.Is(err, client.ErrTaskNotFound) {
-			return
-		}
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d", identifier))
-	})
+	writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
 
 	written, err := writer.Write(content)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 	gomega.Expect(written).To(gomega.Equal(len(content)))
-	gomega.Expect(writer.Close()).To(gomega.Succeed())
+	gomega.Expect(closeWriter()).To(gomega.Succeed())
 
 	return identifier
 }

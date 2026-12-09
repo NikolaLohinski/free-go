@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -27,42 +28,54 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 
 	ginkgo.Context("full lifecycle of a static lease", func() {
 		ginkgo.It("should create, read, update, list and delete a lease for a fake host", func(ctx ginkgo.SpecContext) {
-			address := findUnusedLanAddress(ctx, fbClient)
-			mac := randomLocallyAdministeredMAC()
+			mac := unusedLocallyAdministeredMAC(ctx, fbClient)
+			address := dhcpLeaseAddress(ctx, fbClient)
 			comment := uniqueTestName("dhcp")
 
-			created, err := fbClient.CreateDHCPStaticLease(ctx, types.DHCPStaticLeasePayload{
+			_, err := fbClient.CreateDHCPStaticLease(ctx, types.DHCPStaticLeasePayload{
 				Mac:     mac,
 				IP:      address,
 				Comment: comment,
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(created.ID).ToNot(gomega.BeEmpty())
 
+			// The lease is looked up by MAC so the cleanup never depends on
+			// the shape of the create response.
 			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-				err := fbClient.DeleteDHCPStaticLease(cleanupCtx, created.ID)
-				if errors.Is(err, client.ErrDHCPStaticLeaseNotFound) {
-					return
+				leases, err := fbClient.ListDHCPStaticLease(cleanupCtx)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+				for _, lease := range leases {
+					if !strings.EqualFold(lease.Mac, mac) {
+						continue
+					}
+
+					err := fbClient.DeleteDHCPStaticLease(cleanupCtx, lease.ID)
+					if errors.Is(err, client.ErrDHCPStaticLeaseNotFound) {
+						continue
+					}
+					gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete static lease %q", lease.ID))
 				}
-				gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete static lease %q", created.ID))
 			})
 
-			lease, err := fbClient.GetDHCPStaticLease(ctx, created.ID)
+			leaseID := findStaticLeaseID(ctx, fbClient, mac)
+
+			lease, err := fbClient.GetDHCPStaticLease(ctx, leaseID)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(lease).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-				"ID":      gomega.Equal(created.ID),
+				"ID":      gomega.Equal(leaseID),
 				"Mac":     gomega.WithTransform(strings.ToUpper, gomega.Equal(mac)),
 				"IP":      gomega.Equal(address),
 				"Comment": gomega.Equal(comment),
 			}))
 
 			updatedComment := uniqueTestName("dhcp-updated")
-			_, err = fbClient.UpdateDHCPStaticLease(ctx, created.ID, types.DHCPStaticLeasePayload{
+			_, err = fbClient.UpdateDHCPStaticLease(ctx, leaseID, types.DHCPStaticLeasePayload{
 				Comment: updatedComment,
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			lease, err = fbClient.GetDHCPStaticLease(ctx, created.ID)
+			lease, err = fbClient.GetDHCPStaticLease(ctx, leaseID)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(lease.Comment).To(gomega.Equal(updatedComment))
 			gomega.Expect(lease.IP).To(gomega.Equal(address))
@@ -70,24 +83,37 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 			leases, err := fbClient.ListDHCPStaticLease(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(leases).To(gomega.ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-				"ID":      gomega.Equal(created.ID),
+				"ID":      gomega.Equal(leaseID),
 				"Comment": gomega.Equal(updatedComment),
 			})))
 
-			gomega.Expect(fbClient.DeleteDHCPStaticLease(ctx, created.ID)).To(gomega.Succeed())
+			gomega.Expect(fbClient.DeleteDHCPStaticLease(ctx, leaseID)).To(gomega.Succeed())
 
-			_, err = fbClient.GetDHCPStaticLease(ctx, created.ID)
+			_, err = fbClient.GetDHCPStaticLease(ctx, leaseID)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrDHCPStaticLeaseNotFound))
 		})
 	})
 })
 
-// findUnusedLanAddress returns an IPv4 address of the Freebox LAN that is not
-// the Freebox itself, not reserved by an existing static lease and not used by
-// any host known to the LAN browser. The client exposes no DHCP configuration
-// getter, so the subnet is derived from the LAN configuration (assumed /24).
-func findUnusedLanAddress(ctx context.Context, fbClient client.Client) string {
+const dhcpLeaseAddressEnv = "FREEBOX_E2E_DHCP_LEASE_IP"
+
+// dhcpLeaseAddress returns the address the static lease spec may reserve.
+// The client exposes no DHCP configuration getter, so the configured pool
+// cannot be read: the operator must provide an address inside the DHCP pool
+// through FREEBOX_E2E_DHCP_LEASE_IP, and the spec is skipped otherwise. The
+// address is then checked against the Freebox itself, every static lease and
+// every address the LAN browser knows (which includes dynamic lease holders;
+// the client exposes no dynamic lease list).
+func dhcpLeaseAddress(ctx context.Context, fbClient client.Client) string {
 	ginkgo.GinkgoHelper()
+
+	value, ok := os.LookupEnv(dhcpLeaseAddressEnv)
+	if !ok || value == "" {
+		ginkgo.Skip(fmt.Sprintf("the DHCP pool cannot be read through the client: set %q to an unused address inside the DHCP pool to run this spec", dhcpLeaseAddressEnv))
+	}
+
+	address := net.ParseIP(value).To4()
+	gomega.Expect(address).ToNot(gomega.BeNil(), fmt.Sprintf("%q must be an IPv4 address, got %q", dhcpLeaseAddressEnv, value))
 
 	lanConfig, err := fbClient.GetLanConfig(ctx)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -96,45 +122,89 @@ func findUnusedLanAddress(ctx context.Context, fbClient client.Client) string {
 		ginkgo.Skip(fmt.Sprintf("the Freebox LAN is in %q mode, static leases require %q mode", lanConfig.Mode, types.LanModeRouter))
 	}
 
-	freeboxAddress := net.ParseIP(lanConfig.IP).To4()
-	gomega.Expect(freeboxAddress).ToNot(gomega.BeNil(), fmt.Sprintf("the Freebox LAN address %q is not an IPv4 address", lanConfig.IP))
-
-	used := map[string]bool{freeboxAddress.String(): true}
+	gomega.Expect(address.String()).ToNot(gomega.Equal(lanConfig.IP), fmt.Sprintf("%q must not be the Freebox address", dhcpLeaseAddressEnv))
 
 	leases, err := fbClient.ListDHCPStaticLease(ctx)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 	for _, lease := range leases {
-		used[lease.IP] = true
+		gomega.Expect(lease.IP).ToNot(gomega.Equal(address.String()), fmt.Sprintf("%q is already reserved by static lease %q", address.String(), lease.ID))
 	}
+
+	for _, host := range listLanHosts(ctx, fbClient) {
+		for _, connectivity := range host.L3Connectivities {
+			gomega.Expect(connectivity.Address).ToNot(gomega.Equal(address.String()), fmt.Sprintf("%q is already used by LAN host %q", address.String(), host.ID))
+		}
+	}
+
+	return address.String()
+}
+
+// unusedLocallyAdministeredMAC returns a random unicast MAC address with the
+// locally administered bit set that no static lease or LAN host uses.
+func unusedLocallyAdministeredMAC(ctx context.Context, fbClient client.Client) string {
+	ginkgo.GinkgoHelper()
+
+	known := map[string]bool{}
+
+	leases, err := fbClient.ListDHCPStaticLease(ctx)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	for _, lease := range leases {
+		known[strings.ToUpper(lease.Mac)] = true
+	}
+
+	for _, host := range listLanHosts(ctx, fbClient) {
+		known[strings.ToUpper(host.L2Ident.ID)] = true
+	}
+
+	const attempts = 10
+
+	for range attempts {
+		mac := randomLocallyAdministeredMAC()
+		if !known[mac] {
+			return mac
+		}
+	}
+
+	ginkgo.Fail("could not generate a MAC address unknown to the Freebox")
+
+	return ""
+}
+
+func listLanHosts(ctx context.Context, fbClient client.Client) []types.LanInterfaceHost {
+	ginkgo.GinkgoHelper()
 
 	interfaces, err := fbClient.ListLanInterfaceInfo(ctx)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
+	hosts := []types.LanInterfaceHost{}
+
 	for _, iface := range interfaces {
-		hosts, err := fbClient.GetLanInterface(ctx, iface.Name)
+		interfaceHosts, err := fbClient.GetLanInterface(ctx, iface.Name)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-		for _, host := range hosts {
-			for _, connectivity := range host.L3Connectivities {
-				used[connectivity.Address] = true
-			}
+		hosts = append(hosts, interfaceHosts...)
+	}
+
+	return hosts
+}
+
+func findStaticLeaseID(ctx context.Context, fbClient client.Client, mac string) string {
+	ginkgo.GinkgoHelper()
+
+	leases, err := fbClient.ListDHCPStaticLease(ctx)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	for _, lease := range leases {
+		if strings.EqualFold(lease.Mac, mac) {
+			gomega.Expect(lease.ID).ToNot(gomega.BeEmpty())
+
+			return lease.ID
 		}
 	}
 
-	const (
-		highestCandidate = 249
-		lowestCandidate  = 2
-	)
-
-	for lastByte := highestCandidate; lastByte >= lowestCandidate; lastByte-- {
-		candidate := net.IPv4(freeboxAddress[0], freeboxAddress[1], freeboxAddress[2], byte(lastByte)).String()
-		if !used[candidate] {
-			return candidate
-		}
-	}
-
-	ginkgo.Fail(fmt.Sprintf("no unused address found in the LAN of %q", lanConfig.IP))
+	ginkgo.Fail(fmt.Sprintf("no static lease found for %q after creating it", mac))
 
 	return ""
 }

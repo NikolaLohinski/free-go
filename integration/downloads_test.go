@@ -106,7 +106,6 @@ func addDownloadTask(ctx context.Context, fbClient client.Client, directory, fil
 		Filename:          filename,
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	gomega.Expect(identifier).ToNot(gomega.BeZero())
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 		err := fbClient.DeleteDownloadTask(cleanupCtx, identifier)
@@ -115,6 +114,8 @@ func addDownloadTask(ctx context.Context, fbClient client.Client, directory, fil
 		}
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete download task %d", identifier))
 	})
+
+	gomega.Expect(identifier).ToNot(gomega.BeZero())
 
 	return identifier
 }

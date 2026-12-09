@@ -20,7 +20,6 @@ const (
 	virtualDiskResize    int64 = 2 << 30
 	virtualMachineMemory int64 = 512
 	vmStateTimeout             = 60 * time.Second
-	vmACPIStopTimeout          = 30 * time.Second
 )
 
 var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.Label("mutating", "own-resources"), func() {
@@ -35,28 +34,21 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 		requirePermission(permissions.VM, "vm")
 		requirePermission(permissions.Explorer, "explorer")
 
-		_, err := fbClient.GetVirtualMachineInfo(ctx)
-
-		var apiErr *client.APIError
-		if errors.As(err, &apiErr) {
-			ginkgo.Skip(fmt.Sprintf("this Freebox does not support virtual machines: %q", apiErr.Error()))
-		}
+		// Errors surface directly; only a Freebox that answers but reports
+		// no VM resources at all is treated as lacking VM support.
+		info, err := fbClient.GetVirtualMachineInfo(ctx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		if info.TotalCPUs == 0 || info.TotalMemory == 0 {
+			ginkgo.Skip(fmt.Sprintf("this Freebox reports no VM resources (%d CPUs, %d MiB)", info.TotalCPUs, info.TotalMemory))
+		}
 
 		directory = createScratchDirectory(ctx, fbClient, "vm")
 	})
 
 	ginkgo.Context("full lifecycle of a virtual disk and a virtual machine", func() {
-		ginkgo.It("should create, inspect and resize a disk, then create, read, update, start, stop and delete a VM using it", func(ctx ginkgo.SpecContext) {
-			diskPath := directory + "/" + uniqueTestName("disk") + ".qcow2"
-
-			createTaskID, err := fbClient.CreateVirtualDisk(ctx, types.VirtualDisksCreatePayload{
-				DiskPath: types.Base64Path(diskPath),
-				Size:     virtualDiskSize,
-				DiskType: types.QCow2Disk,
-			})
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			runVirtualDiskTask(ctx, fbClient, createTaskID, types.DiskTaskTypeCreate)
+		ginkgo.It("should create, inspect and resize a disk, then create, read, update and delete a VM using it", func(ctx ginkgo.SpecContext) {
+			diskPath := createVirtualDisk(ctx, fbClient, directory)
 
 			// The disk is not attached to any VM yet, so it holds no QEMU lock.
 			info, err := fbClient.GetVirtualDiskInfo(ctx, diskPath)
@@ -77,21 +69,8 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(info.VirtualSize).To(gomega.Equal(virtualDiskResize))
 
-			payload := types.VirtualMachinePayload{
-				Name:     uniqueTestName("vm"),
-				DiskPath: types.Base64Path(diskPath),
-				DiskType: types.QCow2Disk,
-				Memory:   virtualMachineMemory,
-				OS:       types.DebianOS,
-				VCPUs:    1,
-			}
-
-			created, err := fbClient.CreateVirtualMachine(ctx, payload)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-				deleteVirtualMachine(cleanupCtx, fbClient, created.ID)
-			})
+			payload := virtualMachinePayload(diskPath)
+			created := createVirtualMachine(ctx, fbClient, payload)
 
 			machine, err := fbClient.GetVirtualMachine(ctx, created.ID)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -116,26 +95,72 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(machine.Name).To(gomega.Equal(updatedPayload.Name))
 
-			gomega.Expect(fbClient.StartVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
-			waitForVirtualMachineStatus(ctx, fbClient, created.ID, types.RunningStatus, vmStateTimeout)
-
-			// StopVirtualMachine presses the ACPI power button: the request must
-			// be accepted, but an empty disk has no guest OS to honor it.
-			gomega.Expect(fbClient.StopVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
-
-			if !virtualMachineReachesStatus(ctx, fbClient, created.ID, types.StoppedStatus, vmACPIStopTimeout) {
-				ginkgo.AddReportEntry("vm-stop", fmt.Sprintf("VM %d ignored the ACPI stop request, killing it", created.ID))
-				gomega.Expect(fbClient.KillVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
-				waitForVirtualMachineStatus(ctx, fbClient, created.ID, types.StoppedStatus, vmStateTimeout)
-			}
-
 			gomega.Expect(fbClient.DeleteVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
 
 			_, err = fbClient.GetVirtualMachine(ctx, created.ID)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrVirtualMachineNotFound))
 		})
 	})
+
+	ginkgo.Context("powering a virtual machine", func() {
+		// The disk is blank, so there is no guest OS to honor the ACPI power
+		// button: this only asserts that StopVirtualMachine is accepted for a
+		// running VM, not that the guest shuts down. The cleanup kills and
+		// deletes this spec's VM only.
+		ginkgo.It("should start a VM and accept an ACPI stop request for it", func(ctx ginkgo.SpecContext) {
+			diskPath := createVirtualDisk(ctx, fbClient, directory)
+			created := createVirtualMachine(ctx, fbClient, virtualMachinePayload(diskPath))
+
+			gomega.Expect(fbClient.StartVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
+			waitForVirtualMachineStatus(ctx, fbClient, created.ID, types.RunningStatus, vmStateTimeout)
+
+			gomega.Expect(fbClient.StopVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
+		})
+	})
 })
+
+func virtualMachinePayload(diskPath string) types.VirtualMachinePayload {
+	return types.VirtualMachinePayload{
+		Name:     uniqueTestName("vm"),
+		DiskPath: types.Base64Path(diskPath),
+		DiskType: types.QCow2Disk,
+		Memory:   virtualMachineMemory,
+		OS:       types.DebianOS,
+		VCPUs:    1,
+	}
+}
+
+// createVirtualDisk creates a blank qcow2 disk in directory, which the
+// scratch directory cleanup removes.
+func createVirtualDisk(ctx context.Context, fbClient client.Client, directory string) string {
+	ginkgo.GinkgoHelper()
+
+	diskPath := directory + "/" + uniqueTestName("disk") + ".qcow2"
+
+	taskID, err := fbClient.CreateVirtualDisk(ctx, types.VirtualDisksCreatePayload{
+		DiskPath: types.Base64Path(diskPath),
+		Size:     virtualDiskSize,
+		DiskType: types.QCow2Disk,
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	runVirtualDiskTask(ctx, fbClient, taskID, types.DiskTaskTypeCreate)
+
+	return diskPath
+}
+
+// createVirtualMachine creates a VM and registers its deletion right away.
+func createVirtualMachine(ctx context.Context, fbClient client.Client, payload types.VirtualMachinePayload) types.VirtualMachine {
+	ginkgo.GinkgoHelper()
+
+	created, err := fbClient.CreateVirtualMachine(ctx, payload)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		deleteVirtualMachine(cleanupCtx, fbClient, created.ID)
+	})
+
+	return created
+}
 
 // runVirtualDiskTask waits for a virtual disk task to finish without error,
 // then deletes it.
@@ -184,32 +209,8 @@ func waitForVirtualMachineStatus(ctx context.Context, fbClient client.Client, id
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(taskPollInterval).Should(gomega.Equal(status))
 }
 
-// virtualMachineReachesStatus polls the VM status without failing the spec
-// when the status is not reached before the timeout.
-func virtualMachineReachesStatus(ctx context.Context, fbClient client.Client, identifier int64, status string, timeout time.Duration) bool {
-	ginkgo.GinkgoHelper()
-
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		machine, err := fbClient.GetVirtualMachine(ctx, identifier)
-		gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-		if machine.Status == status {
-			return true
-		}
-
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(taskPollInterval):
-		}
-	}
-
-	return false
-}
-
-// deleteVirtualMachine kills the VM if needed and deletes it; a VM already
-// deleted by the spec is not an error.
+// deleteVirtualMachine kills the given VM if it is not stopped and deletes
+// it; a VM already deleted by the spec is not an error.
 func deleteVirtualMachine(ctx context.Context, fbClient client.Client, identifier int64) {
 	ginkgo.GinkgoHelper()
 

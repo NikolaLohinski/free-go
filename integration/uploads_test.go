@@ -3,7 +3,6 @@
 package integration_test
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -12,6 +11,8 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/gstruct"
 )
+
+const isolatedDeviceEnv = "FREEBOX_E2E_ISOLATED_DEVICE"
 
 var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-resources"), func() {
 	var (
@@ -61,21 +62,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 		ginkgo.It("should cancel an upload that has not been written yet", func(ctx ginkgo.SpecContext) {
 			filename := uniqueTestName("cancel") + ".txt"
 
-			writer, identifier, err := fbClient.FileUploadStart(ctx, types.FileUploadStartActionInput{
-				Filename: filename,
-				Dirname:  types.Base64Path(directory),
-				Force:    types.FileUploadStartActionForceOverwrite,
-				Size:     len(filename),
-			})
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-				err := fbClient.DeleteUploadTask(cleanupCtx, identifier)
-				if errors.Is(err, client.ErrTaskNotFound) {
-					return
-				}
-				gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d", identifier))
-			})
+			_, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(filename))
 
 			gomega.Expect(fbClient.CancelUploadTask(ctx, identifier)).To(gomega.Succeed())
 
@@ -86,12 +73,19 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			// Nothing was written: closing sends an upload_cancel on the
 			// websocket, which may legitimately report the task as already
 			// canceled; only the websocket teardown matters here.
-			_ = writer.Close()
+			_ = closeWriter()
 		})
 	})
 
+	// CleanUploadTasks removes every finished upload task of the device, not
+	// only the ones created here, so it only runs on a device the operator
+	// declares as dedicated to these tests.
 	ginkgo.Context("cleaning finished upload tasks", ginkgo.Serial, func() {
-		ginkgo.It("should remove finished upload tasks when only this spec owns them", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should remove finished upload tasks on an isolated test device", func(ctx ginkgo.SpecContext) {
+			if !envOptIn(isolatedDeviceEnv) {
+				ginkgo.Skip(fmt.Sprintf("CleanUploadTasks is device-wide: set %q to \"true\" only on a Freebox dedicated to these tests", isolatedDeviceEnv))
+			}
+
 			existing, err := fbClient.ListUploadTasks(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 

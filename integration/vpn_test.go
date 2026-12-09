@@ -31,7 +31,6 @@ var _ = ginkgo.Describe("vpn scenarios", func() {
 				Password: randomHex(8),
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(created.Login).To(gomega.Equal(login))
 
 			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 				err := fbClient.DeleteVPNUser(cleanupCtx, login)
@@ -40,6 +39,8 @@ var _ = ginkgo.Describe("vpn scenarios", func() {
 				}
 				gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
 			})
+
+			gomega.Expect(created.Login).To(gomega.Equal(login))
 
 			user, err := fbClient.GetVPNUser(ctx, login)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())

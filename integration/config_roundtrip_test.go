@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
@@ -41,6 +42,8 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 				if restored != original {
 					_, err = fbClient.UpdateLanConfig(cleanupCtx, original)
 					gomega.Expect(err).ToNot(gomega.HaveOccurred(), "failed to restore the original LAN configuration")
+
+					gomega.Expect(fbClient.GetLanConfig(cleanupCtx)).To(gomega.Equal(original), "the LAN configuration differs from the original after restoring it")
 				}
 			})
 
@@ -62,6 +65,8 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 
 			original, err := fbClient.GetSambaConfiguration(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			skipUnlessNetsharePasswordIsUnset("Samba")
 
 			if original.LogonEnabled {
 				ginkgo.Skip(fmt.Sprintf("Samba logon is enabled for %q: restoring it would require the write-only logon password", original.LogonUser))
@@ -91,6 +96,8 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 
 			original, err := fbClient.GetAFPConfiguration(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			skipUnlessNetsharePasswordIsUnset("AFP")
 
 			if original.LoginName != "" {
 				ginkgo.Skip(fmt.Sprintf("an AFP login %q is configured: restoring it would require the write-only login password", original.LoginName))
@@ -129,39 +136,38 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 				ginkgo.Skip("no network control entry exists, and the client cannot create one")
 			}
 
-			original := entries[0]
-			payload := types.NetworkControlPayload{
-				ProfileID:       original.ProfileID,
-				OverrideMode:    original.OverrideMode,
-				OverrideUntil:   original.OverrideUntil,
-				Override:        original.Override,
-				Macs:            original.Macs,
-				Resolution:      original.Resolution,
-				CustomDayRanges: original.CustomDayRanges,
-			}
+			// Re-read the entry so the restore baseline is the freshest state.
+			original, err := fbClient.GetNetworkControl(ctx, entries[0].ProfileID)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			payload := networkControlWritableFields(original)
 
 			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 				restored, err := fbClient.GetNetworkControl(cleanupCtx, original.ProfileID)
 				gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-				if restored.Override != original.Override || restored.OverrideMode != original.OverrideMode || restored.OverrideUntil != original.OverrideUntil {
-					_, err = fbClient.UpdateNetworkControl(cleanupCtx, payload)
-					gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to restore network control of profile %d", original.ProfileID))
+				if networkControlWritableFieldsMatch(restored, payload) {
+					return
 				}
+
+				_, err = fbClient.UpdateNetworkControl(cleanupCtx, payload)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to restore network control of profile %d", original.ProfileID))
+
+				restored, err = fbClient.GetNetworkControl(cleanupCtx, original.ProfileID)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				gomega.Expect(networkControlWritableFieldsMatch(restored, payload)).To(gomega.BeTrue(),
+					fmt.Sprintf("network control of profile %d differs from the original after restoring it", original.ProfileID))
 			})
 
 			// Any real change (override, rules) could cut a profile's access,
 			// so the write is the exact configuration that was just read.
 			updated, err := fbClient.UpdateNetworkControl(ctx, payload)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(updated).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-				"ProfileID":       gomega.Equal(original.ProfileID),
-				"Override":        gomega.Equal(original.Override),
-				"OverrideMode":    gomega.Equal(original.OverrideMode),
-				"OverrideUntil":   gomega.Equal(original.OverrideUntil),
-				"Macs":            gomega.ConsistOf(original.Macs),
-				"CustomDayRanges": gomega.ConsistOf(original.CustomDayRanges),
-			}))
+			gomega.Expect(networkControlWritableFieldsMatch(updated, payload)).To(gomega.BeTrue())
+
+			reread, err := fbClient.GetNetworkControl(ctx, original.ProfileID)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(networkControlWritableFieldsMatch(reread, payload)).To(gomega.BeTrue())
 		})
 	})
 
@@ -224,3 +230,49 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 		})
 	})
 })
+
+const netshareNoSavedPasswordEnv = "FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD"
+
+// skipUnlessNetsharePasswordIsUnset skips Samba and AFP writes unless the
+// operator states that no password is saved for the service. The client
+// always sends login_password, the API never returns the saved one, so an
+// empty write could erase a saved password without the spec noticing.
+func skipUnlessNetsharePasswordIsUnset(service string) {
+	ginkgo.GinkgoHelper()
+
+	if !envOptIn(netshareNoSavedPasswordEnv) {
+		ginkgo.Skip(fmt.Sprintf("a %s write always sends login_password and the saved one cannot be read back: set %q to \"true\" only if no %s password is saved", service, netshareNoSavedPasswordEnv, service))
+	}
+}
+
+// networkControlWritableFields returns the writable part of a network
+// control entry, as sent back by UpdateNetworkControl.
+func networkControlWritableFields(info types.NetworkControlInfo) types.NetworkControlPayload {
+	return types.NetworkControlPayload{
+		ProfileID:       info.ProfileID,
+		OverrideMode:    info.OverrideMode,
+		OverrideUntil:   info.OverrideUntil,
+		Override:        info.Override,
+		Macs:            info.Macs,
+		Resolution:      info.Resolution,
+		CustomDayRanges: info.CustomDayRanges,
+	}
+}
+
+// networkControlWritableFieldsMatch compares every writable field, treating
+// lists as unordered and nil lists as empty.
+func networkControlWritableFieldsMatch(info types.NetworkControlInfo, expected types.NetworkControlPayload) bool {
+	actual := networkControlWritableFields(info)
+
+	return actual.ProfileID == expected.ProfileID &&
+		actual.OverrideMode == expected.OverrideMode &&
+		actual.OverrideUntil == expected.OverrideUntil &&
+		actual.Override == expected.Override &&
+		actual.Resolution == expected.Resolution &&
+		sameElements(actual.Macs, expected.Macs) &&
+		sameElements(actual.CustomDayRanges, expected.CustomDayRanges)
+}
+
+func sameElements(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
