@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
@@ -31,12 +32,18 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 	})
 
 	ginkgo.Context("full lifecycle of an upload task", func() {
-		ginkgo.It("should upload a small file, read, list and delete its task", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should upload a small file while reading and listing its task", func(ctx ginkgo.SpecContext) {
 			filename := uniqueTestName("upload") + ".txt"
 			content := []byte(filename + "\n")
 
-			identifier := uploadFile(ctx, fbClient, directory, filename, content)
+			writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
 
+			written, err := writer.Write(content)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(written).To(gomega.Equal(len(content)))
+
+			// Freebox OS v16 removes an upload task as soon as the upload is
+			// finalized, so the task is inspected before closing the writer.
 			task, err := fbClient.GetUploadTask(ctx, identifier)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(task).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
@@ -44,24 +51,21 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 				"UploadName": gomega.Equal(filename),
 				"Size":       gomega.BeEquivalentTo(len(content)),
 				"Uploaded":   gomega.BeEquivalentTo(len(content)),
-				"Status":     gomega.Equal(types.UploadTaskStatusDone),
+				"Status":     gomega.Equal(types.UploadTaskStatusInProgress),
 			}))
 
 			tasks, err := fbClient.ListUploadTasks(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(tasks).To(gomega.ContainElement(gomega.HaveField("ID", identifier)))
 
+			gomega.Expect(closeWriter()).To(gomega.Succeed())
+
 			info, err := fbClient.GetFileInfo(ctx, directory+"/"+filename)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(info.SizeBytes).To(gomega.BeEquivalentTo(len(content)))
-
-			gomega.Expect(fbClient.DeleteUploadTask(ctx, identifier)).To(gomega.Succeed())
-
-			_, err = fbClient.GetUploadTask(ctx, identifier)
-			gomega.Expect(err).To(gomega.MatchError(client.ErrTaskNotFound))
 		})
 
-		ginkgo.It("should cancel an upload that has not been written yet", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should cancel and delete an upload that has not been written yet", func(ctx ginkgo.SpecContext) {
 			filename := uniqueTestName("cancel") + ".txt"
 
 			_, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(filename))
@@ -71,6 +75,11 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			task, err := fbClient.GetUploadTask(ctx, identifier)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(task.Status).To(gomega.Equal(types.UploadTaskStatusCancelled))
+
+			gomega.Expect(fbClient.DeleteUploadTask(ctx, identifier)).To(gomega.Succeed())
+
+			_, err = fbClient.GetUploadTask(ctx, identifier)
+			gomega.Expect(err).To(gomega.MatchError(client.ErrTaskNotFound))
 
 			// Nothing was written: closing sends an upload_cancel on the
 			// websocket, which may legitimately report the task as already
@@ -103,10 +112,12 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			}
 
 			// The sweep must have something to remove, or a no-op would pass.
-			gomega.Expect(tasks).To(gomega.ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-				"ID":     gomega.Equal(identifier),
-				"Status": gomega.Equal(types.UploadTaskStatusDone),
-			})))
+			// Freebox OS v16 already removes finished upload tasks by itself.
+			if !slices.ContainsFunc(tasks, func(task types.UploadTask) bool {
+				return task.ID == identifier && task.Status == types.UploadTaskStatusDone
+			}) {
+				ginkgo.Skip(fmt.Sprintf("the Freebox removed finished upload task %d by itself: CleanUploadTasks has nothing of this spec's to sweep", identifier))
+			}
 
 			gomega.Expect(fbClient.CleanUploadTasks(ctx)).To(gomega.Succeed())
 
