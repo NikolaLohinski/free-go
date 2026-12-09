@@ -3,10 +3,14 @@
 package integration_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/nikolalohinski/free-go/client"
+	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -19,6 +23,8 @@ var (
 	root     string
 
 	freeboxClient client.Client
+
+	testRunPrefix = "free-go-e2e-" + uuid.New().String()[:8]
 )
 
 func init() {
@@ -61,4 +67,39 @@ func Must(err error) {
 func MustReturn[T interface{}](r T, err error) T {
 	Must(err)
 	return r
+}
+
+func newAuthenticatedClient(ctx context.Context) (client.Client, types.Permissions) {
+	GinkgoHelper()
+
+	fbClient, err := client.New(endpoint, version)
+	Expect(err).ToNot(HaveOccurred())
+
+	fbClient = fbClient.WithAppID(appID).WithPrivateToken(token)
+
+	permissions, err := fbClient.Login(ctx)
+	Expect(err).ToNot(HaveOccurred())
+
+	DeferCleanup(func(cleanupCtx context.Context) {
+		Expect(fbClient.Logout(cleanupCtx)).To(Succeed())
+	})
+
+	return fbClient, permissions
+}
+
+func requirePermission(granted bool, permission string) {
+	GinkgoHelper()
+
+	Expect(granted).To(
+		BeTrue(),
+		fmt.Sprintf("the token for the '%s' app does not have the '%s' permission", appID, permission),
+	)
+}
+
+func uniqueTestName(suffix string) string {
+	if suffix == "" {
+		return fmt.Sprintf("%s-%s", testRunPrefix, uuid.New().String()[:8])
+	}
+
+	return fmt.Sprintf("%s-%s-%s", testRunPrefix, suffix, uuid.New().String()[:4])
 }
