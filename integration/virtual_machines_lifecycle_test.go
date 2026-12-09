@@ -29,6 +29,8 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 	)
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		requireWriteOptIn()
+
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.VM, "vm")

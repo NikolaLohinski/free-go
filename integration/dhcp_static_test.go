@@ -21,6 +21,8 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 	var fbClient client.Client
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		requireWriteOptIn()
+
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Settings, "settings")

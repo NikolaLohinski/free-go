@@ -23,6 +23,8 @@ var _ = ginkgo.Describe("download task scenarios", ginkgo.Label("mutating", "own
 	)
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		requireWriteOptIn()
+
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Downloader, "downloader")

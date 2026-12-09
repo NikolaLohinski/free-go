@@ -23,6 +23,10 @@ var _ = ginkgo.Describe("vpn scenarios", func() {
 	})
 
 	ginkgo.Context("full lifecycle of a VPN user", ginkgo.Label("mutating", "own-resources"), func() {
+		ginkgo.BeforeEach(func() {
+			requireWriteOptIn()
+		})
+
 		ginkgo.It("should create, read, update, list, download the client config of and delete a user", func(ctx ginkgo.SpecContext) {
 			login := uniqueTestName("vpn")
 

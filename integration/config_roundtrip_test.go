@@ -25,6 +25,8 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 	)
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		requireWriteOptIn()
+
 		fbClient, permissions = newAuthenticatedClient(ctx)
 	})
 

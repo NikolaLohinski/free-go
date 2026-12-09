@@ -336,11 +336,13 @@ Then, you should be able to run:
 mage go:integration
 ```
 
-**Warning:** the unfiltered suite writes to the Freebox. Besides the labeled specs below, the older port forwarding, file management and virtual machine specs are unlabeled and also create (and remove) resources.
+**Warning:** the unfiltered suite writes to the Freebox. The older port forwarding, file management and virtual machine specs are unlabeled and always create (and remove) resources.
 
 New specs that write to the Freebox carry the `mutating` label plus one of:
 * `own-resources`: create and remove their own `free-go-e2e-` resources. Run them alone with `ginkgo -tags=integration --label-filter='own-resources' ./integration` ;
 * `global-config`: serial round-trips of Freebox-wide settings that restore the original values. Run them alone with `ginkgo -tags=integration --label-filter='global-config' ./integration`.
+
+These labeled specs are skipped unless `FREEBOX_E2E_ALLOW_WRITES=true` is set.
 
 Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: an unused address inside the DHCP pool, required by the static lease spec ;

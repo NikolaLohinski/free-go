@@ -30,6 +30,22 @@ func envOptIn(name string) bool {
 	return os.Getenv(name) == "true"
 }
 
+// allowWritesEnv must be set to "true" for any spec labeled own-resources or
+// global-config to run. It is off by default so that an unfiltered run (such
+// as the integration workflow on push to main) never performs these writes.
+const allowWritesEnv = "FREEBOX_E2E_ALLOW_WRITES"
+
+// requireWriteOptIn skips the current spec unless the operator allowed specs
+// that write to the Freebox. Call it first in the BeforeEach of every
+// container labeled own-resources or global-config.
+func requireWriteOptIn() {
+	ginkgo.GinkgoHelper()
+
+	if !envOptIn(allowWritesEnv) {
+		ginkgo.Skip(fmt.Sprintf("this spec writes to the Freebox: set %q to \"true\" to run it", allowWritesEnv))
+	}
+}
+
 // createScratchDirectory creates a uniquely named directory under the
 // configured root and removes it (and everything created inside it) once the
 // current spec is over.
