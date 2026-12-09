@@ -55,8 +55,22 @@ func (v *VirtualMachinesInfo) UnmarshalJSON(data []byte) error {
 }
 
 func unmarshalPortsField(field string, data json.RawMessage) ([]string, error) {
-	var list []string
-	if err := json.Unmarshal(data, &list); err == nil {
+	var rawList []*string
+	if err := json.Unmarshal(data, &rawList); err == nil {
+		if rawList == nil {
+			return nil, nil
+		}
+
+		list := make([]string, len(rawList))
+
+		for index, element := range rawList {
+			if element == nil {
+				return nil, fmt.Errorf("received unexpected null element in %s", field)
+			}
+
+			list[index] = *element
+		}
+
 		return list, nil
 	}
 
