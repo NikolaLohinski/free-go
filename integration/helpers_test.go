@@ -16,6 +16,7 @@ import (
 	"github.com/nikolalohinski/free-go/types"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/gleak"
 )
 
 const (
@@ -225,6 +226,25 @@ func uploadFile(ctx context.Context, fbClient client.Client, directory, filename
 	gomega.Expect(closeWriter()).To(gomega.Succeed())
 
 	return identifier
+}
+
+// expectNoLeakedGoroutines snapshots the running goroutines and, once the spec
+// and every cleanup registered after this call are over, fails if a goroutine
+// started since is still running. Call it right after creating the client, so
+// the websocket and event listener teardowns run before the check.
+func expectNoLeakedGoroutines() {
+	ginkgo.GinkgoHelper()
+
+	snapshot := gleak.Goroutines()
+
+	ginkgo.DeferCleanup(func() {
+		gomega.Eventually(gleak.Goroutines).WithTimeout(10 * time.Second).ShouldNot(gleak.HaveLeaked(
+			snapshot,
+			// http.DefaultClient keeps idle keep-alive connections open, each
+			// served by a read and a write loop started by dialConn.
+			gleak.IgnoringCreator("net/http.(*Transport).dialConn"),
+		))
+	})
 }
 
 // listFiles collects every file ListFiles yields at path, stopping at the first error.

@@ -27,6 +27,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Explorer, "explorer")
+		expectNoLeakedGoroutines()
 
 		directory = createScratchDirectory(ctx, fbClient, "uploads")
 	})

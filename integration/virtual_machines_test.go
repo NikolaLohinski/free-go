@@ -61,6 +61,8 @@ var _ = Describe("virtual machines", Ordered, func() {
 	})
 	Context("full lifecycle for a virtual machine", func() {
 		It("should not return an error nor unexpected responses", func() {
+			expectNoLeakedGoroutines()
+
 			// create the virtual machine
 			virtualMachine, err := freeboxClient.CreateVirtualMachine(ctx, types.VirtualMachinePayload{
 				Name:     fmt.Sprintf("free-go.integration.tests.%s", uuid.New().String())[:30],
@@ -72,14 +74,20 @@ var _ = Describe("virtual machines", Ordered, func() {
 			})
 			Expect(err).To(BeNil())
 
-			// register for state change
-			eventStream, err := freeboxClient.ListenEvents(ctx, []types.EventDescription{
+			// register for state change, and stop listening once the spec is over
+			listenCtx, stopListening := context.WithCancel(ctx)
+			eventStream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
 				{
 					Source: "vm",
 					Name:   "state_changed",
 				},
 			})
 			Expect(err).To(BeNil())
+			DeferCleanup(func() {
+				stopListening()
+				// Each BeClosed poll reads one pending event, draining those sent while the listener shuts down.
+				Eventually(eventStream, "10s").Should(BeClosed())
+			})
 
 			// start the virtual machine
 			Expect(freeboxClient.StartVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())

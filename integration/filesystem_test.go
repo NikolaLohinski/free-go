@@ -31,6 +31,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Explorer, "explorer")
+		expectNoLeakedGoroutines()
 
 		directory = createScratchDirectory(ctx, fbClient, "fs")
 		filename = uniqueTestName("file") + ".txt"
