@@ -1,0 +1,131 @@
+package clientfake_test
+
+import (
+	"context"
+	"io"
+
+	"github.com/nikolalohinski/free-go/client"
+	"github.com/nikolalohinski/free-go/clientfake"
+	"github.com/nikolalohinski/free-go/types"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+var _ = Describe("Downloads", func() {
+	var (
+		ctx  context.Context
+		fake *clientfake.Fake
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		fake = clientfake.New()
+	})
+
+	It("gets, updates, and seeds download configuration", func() {
+		cfg, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.MaxDownloadingTasks).To(Equal(5))
+
+		cfg.MaxDownloadingTasks = 10
+		cfg.Throttling.Schedule = []types.DlThrottlingMode{types.DlThrottlingModeNormal}
+		updated, err := fake.UpdateDownloadConfiguration(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(updated.MaxDownloadingTasks).To(Equal(10))
+
+		cfg.MaxDownloadingTasks = 2
+		fake.SeedDownloadConfiguration(cfg)
+		seeded, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seeded.MaxDownloadingTasks).To(Equal(2))
+	})
+
+	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {
+		_, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs: []string{"https://example.com/a", "https://example.com/b"},
+			Filename:     "single.bin",
+		})
+		Expect(err).To(HaveOccurred())
+
+		_, err = fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs: []string{"https://example.com/a"},
+			Recursive:    true,
+			Hash:         "sha256:abc",
+		})
+		Expect(err).To(HaveOccurred())
+
+		emptyID, err := fake.AddDownloadTask(ctx, types.DownloadRequest{})
+		Expect(err).NotTo(HaveOccurred())
+		emptyTask, err := fake.GetDownloadTask(ctx, emptyID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(emptyTask.Status).To(BeEquivalentTo(types.DownloadTaskStatusError))
+		Expect(emptyTask.Error).To(Equal(types.DownloadTaskErrorInvalidURL))
+
+		const url = "https://example.com/images/os.img"
+		fake.SeedDownloadURLWithHashes(url, []byte("disk-image-bytes"), map[types.HashType]string{
+			types.HashTypeSHA256: "0123456789abcdef",
+		})
+
+		badID, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs:      []string{url},
+			DownloadDirectory: "/Freebox/dl",
+			Hash:              "sha256:wrong",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		badTask, err := fake.GetDownloadTask(ctx, badID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(badTask.Status).To(BeEquivalentTo(types.DownloadTaskStatusError))
+		Expect(badTask.Error).To(Equal(types.DownloadTaskErrorBadHash))
+
+		okID, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs:      []string{url},
+			DownloadDirectory: "/Freebox/dl",
+			Hash:              "sha256:0123456789abcdef",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		okTask, err := fake.GetDownloadTask(ctx, okID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(okTask.Status).To(BeEquivalentTo(types.DownloadTaskStatusDone))
+		Expect(okTask.Name).To(Equal("os.img"))
+
+		file, err := fake.GetFile(ctx, "/Freebox/dl/os.img")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(file.Content)).To(Equal([]byte("disk-image-bytes")))
+
+		hashTask, err := fake.AddHashFileTask(ctx, types.HashPayload{
+			Path:     types.Base64Path("/Freebox/dl/os.img"),
+			HashType: types.HashTypeSHA256,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.GetHashResult(ctx, hashTask.ID)).To(Equal("0123456789abcdef"))
+
+		Expect(fake.UpdateDownloadTask(ctx, okID, types.DownloadTaskUpdate{
+			Status:     types.DownloadTaskStatusStopped,
+			IOPriority: types.DownloadTaskIOPriorityHigh,
+		})).To(Succeed())
+
+		Expect(fake.DeleteDownloadTask(ctx, okID)).To(Succeed())
+		_, err = fake.GetDownloadTask(ctx, okID)
+		Expect(err).To(Equal(client.ErrTaskNotFound))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/dl/os.img")
+		Expect(err).NotTo(HaveOccurred())
+
+		fake.SeedDownloadURL("https://example.com/erase.bin", []byte("bye"))
+		eraseID, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs:      []string{"https://example.com/erase.bin"},
+			DownloadDirectory: "/Freebox/dl",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.EraseDownloadTask(ctx, eraseID)).To(Succeed())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/dl/erase.bin")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		Expect(fake.DeleteDownloadTask(ctx, 9999)).To(Equal(client.ErrTaskNotFound))
+		Expect(fake.EraseDownloadTask(ctx, 9999)).To(Equal(client.ErrTaskNotFound))
+		Expect(fake.UpdateDownloadTask(ctx, 9999, types.DownloadTaskUpdate{})).To(Equal(client.ErrTaskNotFound))
+
+		tasks, err := fake.ListDownloadTasks(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tasks).To(HaveLen(2))
+	})
+})

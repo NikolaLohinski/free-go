@@ -82,6 +82,19 @@ The bare array `fs/ls/{path}` returns on API v10, such as `[{"name": "file.txt",
 
 `ListenEvents` returns a buffered stream of notifications. Keep draining it until it closes: a consumer that stops draining stops the listener from reading its websocket, which keeps the listener and its socket open and loses the notifications that follow. Cancel the context, then drain the stream to its end, to release both.
 
+### Testing with the in-memory fake
+
+To test code that depends on `client.Client` offline without real Freebox hardware, import `github.com/nikolalohinski/free-go/clientfake`:
+
+```go
+fake := clientfake.New()
+fake.SeedFile("/Freebox/notes.txt", []byte("hello"), "text/plain")
+fake.SeedProfile(types.Profile{ID: 1, Name: "Home"})
+fake.SetMethodErrorOnce("GetSystemInfo", errors.New("temporary failure"))
+```
+
+`*clientfake.Fake` implements every method of `client.Client`, is safe for concurrent use, and supports functional options (`WithClock`, `WithAPIVersion`, `WithPermissions`, `WithSystemInfo`, `WithErrorHook`), `Seed*` fixture helpers, and error-injection hooks.
+
 ## Generating credentials
 
 At the time of this writing, generating credentials can only be done via the Freebox API. Please see [the documentation of this `terraform` provider](https://nikolalohinski.github.io/terraform-provider-freebox/provider.html#generating-credentials) which leverages `free-go` to provide a simple CLI to interact with the API and generate tokens.
