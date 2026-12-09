@@ -11,6 +11,139 @@ import (
 
 var _ = Describe("virtual machines", func() {
 	returnedErr := new(error)
+	Context("json unmarshal of VirtualMachinesInfo", func() {
+		var (
+			payload []byte
+
+			info *types.VirtualMachinesInfo
+		)
+		BeforeEach(func() {
+			payload = make([]byte, 0)
+
+			info = new(types.VirtualMachinesInfo)
+		})
+		JustBeforeEach(func() {
+			*returnedErr = json.Unmarshal(payload, info)
+		})
+		Context("when sata_ports is an empty object", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_used": false,
+					"sata_used": false,
+					"sata_ports": {},
+					"used_memory": 2048,
+					"usb_ports": ["usb-external-type-a"],
+					"used_cpus": 2,
+					"total_memory": 2048,
+					"total_cpus": 2
+				}`)
+			})
+			It("should unmarshal sata_ports as an empty slice", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(*info).To(Equal(types.VirtualMachinesInfo{
+					USBUsed:     false,
+					SATAUsed:    false,
+					SATAPorts:   []string{},
+					UsedMemory:  2048,
+					USBPorts:    []string{"usb-external-type-a"},
+					UsedCPUs:    2,
+					TotalMemory: 2048,
+					TotalCPUs:   2,
+				}))
+			})
+		})
+		Context("when sata_ports is a list of strings", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": ["sata-internal-p0", "sata-internal-p1"]
+				}`)
+			})
+			It("should return the sata ports", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).To(Equal([]string{"sata-internal-p0", "sata-internal-p1"}))
+			})
+		})
+		Context("when sata_ports is an empty array", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": []
+				}`)
+			})
+			It("should return an empty slice", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).To(Equal([]string{}))
+			})
+		})
+		Context("when usb_ports is an empty object", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_ports": {}
+				}`)
+			})
+			It("should unmarshal usb_ports as an empty slice", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.USBPorts).To(Equal([]string{}))
+			})
+		})
+		Context("when sata_ports is a non-empty object", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": {"port": "sata-0"}
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when usb_ports is a non-empty object", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_ports": {"port": "usb-0"}
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when sata_ports is a list of non-strings", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": [1, 2]
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when sata_ports is an unexpected type", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": 123
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when sata_ports is a string", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": "sata-0"
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when payload is malformed json", func() {
+			JustBeforeEach(func() {
+				*returnedErr = (&types.VirtualMachinesInfo{}).UnmarshalJSON([]byte(`{`))
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+	})
 	Context("json unmarshal of bind_usb_ports in the VirtualMachine object", func() {
 		var (
 			payload []byte

@@ -16,7 +16,7 @@ type SambaConfigurationPayload struct {
 
 type AFPConfiguration struct {
 	Enabled    bool                  `json:"enabled"`     // is afp service enabled
-	GuestAllow string                `json:"guest_allow"` // allow guest to access shared files
+	GuestAllow bool                  `json:"guest_allow"` // allow guest to access shared files
 	ServerType netshareAFPServerType `json:"server_type"` // Afp server type (to display proper icon) in MacOS
 	LoginName  string                `json:"login_name"`  // Afp user name
 }
