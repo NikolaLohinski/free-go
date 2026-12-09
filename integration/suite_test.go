@@ -92,7 +92,7 @@ func requirePermission(granted bool, permission string) {
 
 	Expect(granted).To(
 		BeTrue(),
-		fmt.Sprintf("the token for the '%s' app does not have the '%s' permission", appID, permission),
+		fmt.Sprintf("the token for the %q app does not have the %q permission", appID, permission),
 	)
 }
 
