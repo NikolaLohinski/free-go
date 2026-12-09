@@ -348,7 +348,7 @@ Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
 * `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
 * `FREEBOX_E2E_DOWNLOAD_NO_SAVED_NNTP_PASSWORD=true`: no NNTP (news) password is saved, required by the download configuration round-trip ;
-* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the device-wide upload task cleanup.
+* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the device-wide upload task cleanup and by the VPN user update spec, which reserves an address of the live VPN client pool.
 
 ## About
 

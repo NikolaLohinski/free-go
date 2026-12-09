@@ -3,8 +3,10 @@
 package integration_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -128,7 +130,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 	})
 
 	ginkgo.Context("managing filesystem tasks", func() {
-		ginkgo.It("should list, read, update and delete a task", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should list, read and delete a task", func(ctx ginkgo.SpecContext) {
 			task, err := fbClient.AddHashFileTask(ctx, types.HashPayload{
 				HashType: types.HashTypeMD5,
 				Path:     types.Base64Path(filePath),
@@ -140,25 +142,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(tasks).To(gomega.ContainElement(gomega.HaveField("ID", task.ID)))
 
-			// A tiny file is hashed almost instantly, so the task may already
-			// be done when the pause request reaches the Freebox.
-			paused, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
-				State: types.FileTaskStatePaused,
-			})
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(paused.ID).To(gomega.Equal(task.ID))
-			gomega.Expect(paused.State).To(gomega.BeElementOf(types.FileTaskStatePaused, types.FileTaskStateDone))
-
-			if paused.State == types.FileTaskStatePaused {
-				resumed, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
-					State: types.FileTaskStateRunning,
-				})
-				gomega.Expect(err).ToNot(gomega.HaveOccurred())
-				gomega.Expect(resumed.State).ToNot(gomega.Equal(types.FileTaskStatePaused))
-			}
-
-			finished := waitForFileSystemTask(ctx, fbClient, task.ID)
-			gomega.Expect(finished.State).To(gomega.Equal(types.FileTaskStateDone))
+			waitForSuccessfulFileSystemTask(ctx, fbClient, task.ID)
 
 			read, err := fbClient.GetFileSystemTask(ctx, task.ID)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -173,5 +157,64 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 			_, err = fbClient.GetFileSystemTask(ctx, task.ID)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrTaskNotFound))
 		})
+
+		ginkgo.It("should pause and resume a running task", func(ctx ginkgo.SpecContext) {
+			// Large enough for the hash to still be running when the pause
+			// request reaches the Freebox.
+			largeName := uniqueTestName("large") + ".bin"
+			uploadZeroFile(ctx, fbClient, directory, largeName, largeFileSize)
+
+			task, err := fbClient.AddHashFileTask(ctx, types.HashPayload{
+				HashType: types.HashTypeSHA512,
+				Path:     types.Base64Path(directory + "/" + largeName),
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			deferDeleteFileSystemTask(fbClient, task.ID)
+
+			paused, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
+				State: types.FileTaskStatePaused,
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(paused.ID).To(gomega.Equal(task.ID))
+
+			if paused.State == types.FileTaskStateDone {
+				ginkgo.Skip(fmt.Sprintf("hashing %d bytes finished before the pause request was handled: pause and resume were not exercised", largeFileSize))
+			}
+
+			reread, err := fbClient.GetFileSystemTask(ctx, task.ID)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(reread.State).To(gomega.Equal(types.FileTaskStatePaused))
+
+			resumed, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
+				State: types.FileTaskStateRunning,
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(resumed.State).ToNot(gomega.Equal(types.FileTaskStatePaused))
+
+			waitForSuccessfulFileSystemTask(ctx, fbClient, task.ID)
+		})
 	})
 })
+
+// largeFileSize is the size of the file hashed by the pause and resume spec.
+const largeFileSize = 128 << 20
+
+// uploadZeroFile uploads size zero bytes to directory/filename in chunks of
+// 1 MiB. The file lives in a scratch directory removed after the spec.
+func uploadZeroFile(ctx context.Context, fbClient client.Client, directory, filename string, size int) {
+	ginkgo.GinkgoHelper()
+
+	writer, closeWriter, _ := startUpload(ctx, fbClient, directory, filename, size)
+
+	chunk := make([]byte, 1<<20)
+	for remaining := size; remaining > 0; remaining -= len(chunk) {
+		if remaining < len(chunk) {
+			chunk = chunk[:remaining]
+		}
+
+		_, err := writer.Write(chunk)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	}
+
+	gomega.Expect(closeWriter()).To(gomega.Succeed())
+}
