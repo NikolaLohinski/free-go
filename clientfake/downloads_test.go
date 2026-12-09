@@ -2,6 +2,7 @@ package clientfake_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -88,6 +89,51 @@ var _ = Describe("Downloads", func() {
 		afterSeed, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(afterSeed.BlockList.Sources).To(Equal([]string{"https://example.com/seed.txt"}))
+
+		// Verify []map[string]string deep-cloning.
+		mapSlice := []map[string]string{{"url": "https://example.com/a.txt"}}
+		updatedMapSlice, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: mapSlice},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		mapSlice[0]["url"] = "https://mutated-input.example.com"
+		updatedMapSlice.BlockList.Sources.([]map[string]string)[0]["url"] = "https://mutated-return.example.com"
+
+		fetchedMapSlice, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fetchedMapSlice.BlockList.Sources).To(Equal([]map[string]string{{"url": "https://example.com/a.txt"}}))
+
+		// Verify json.RawMessage deep-cloning and exact type preservation.
+		rawInput := json.RawMessage(`["https://example.com/raw.txt"]`)
+		updatedRaw, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: rawInput},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		rawInput[0] = 'X'
+		updatedRaw.BlockList.Sources.(json.RawMessage)[0] = 'Y'
+
+		fetchedRaw, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fetchedRaw.BlockList.Sources).To(Equal(json.RawMessage(`["https://example.com/raw.txt"]`)))
+
+		// Verify typed nil values remain typed nil rather than becoming empty collections.
+		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: ([]any)(nil)},
+		})
+		fetchedNilSlice, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		typedNilSlice, ok := fetchedNilSlice.BlockList.Sources.([]any)
+		Expect(ok).To(BeTrue())
+		Expect(typedNilSlice).To(BeNil())
+
+		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: (map[string]any)(nil)},
+		})
+		fetchedNilMap, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		typedNilMap, ok := fetchedNilMap.BlockList.Sources.(map[string]any)
+		Expect(ok).To(BeTrue())
+		Expect(typedNilMap).To(BeNil())
 	})
 
 	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {

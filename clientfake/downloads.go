@@ -4,10 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"net/url"
 	goPath "path"
-	"slices"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -26,41 +25,108 @@ type downloadEntry struct {
 	fileKeys []string
 }
 
-func cloneAnySlice(items []any) []any {
-	cloned := make([]any, len(items))
-
-	for idx, item := range items {
-		cloned[idx] = cloneBlockListSources(item)
+func cloneReflectSlice(val reflect.Value) reflect.Value {
+	if val.IsNil() {
+		return reflect.Zero(val.Type())
 	}
 
-	return cloned
+	out := reflect.MakeSlice(val.Type(), val.Len(), val.Len())
+
+	for idx := range val.Len() {
+		out.Index(idx).Set(cloneReflectValue(val.Index(idx)))
+	}
+
+	return out
 }
 
-func cloneAnyMap(items map[string]any) map[string]any {
-	cloned := make(map[string]any, len(items))
-
-	for key, item := range items {
-		cloned[key] = cloneBlockListSources(item)
+func cloneReflectMap(val reflect.Value) reflect.Value {
+	if val.IsNil() {
+		return reflect.Zero(val.Type())
 	}
 
-	return cloned
+	out := reflect.MakeMapWithSize(val.Type(), val.Len())
+
+	iter := val.MapRange()
+	for iter.Next() {
+		out.SetMapIndex(cloneReflectValue(iter.Key()), cloneReflectValue(iter.Value()))
+	}
+
+	return out
+}
+
+func cloneReflectStruct(val reflect.Value) reflect.Value {
+	out := reflect.New(val.Type()).Elem()
+	out.Set(val)
+
+	for idx := range val.NumField() {
+		field := out.Field(idx)
+		if field.CanSet() {
+			field.Set(cloneReflectValue(val.Field(idx)))
+		}
+	}
+
+	return out
+}
+
+func cloneReflectArray(val reflect.Value) reflect.Value {
+	out := reflect.New(val.Type()).Elem()
+
+	for idx := range val.Len() {
+		out.Index(idx).Set(cloneReflectValue(val.Index(idx)))
+	}
+
+	return out
+}
+
+func cloneReflectPointer(val reflect.Value) reflect.Value {
+	if val.IsNil() {
+		return reflect.Zero(val.Type())
+	}
+
+	out := reflect.New(val.Type().Elem())
+	out.Elem().Set(cloneReflectValue(val.Elem()))
+
+	return out
+}
+
+func cloneReflectInterface(val reflect.Value) reflect.Value {
+	if val.IsNil() {
+		return reflect.Zero(val.Type())
+	}
+
+	return cloneReflectValue(val.Elem())
+}
+
+func cloneReflectValue(val reflect.Value) reflect.Value {
+	if !val.IsValid() {
+		return val
+	}
+
+	//nolint:exhaustive // Only composite kinds can hold mutable references.
+	switch val.Kind() {
+	case reflect.Slice:
+		return cloneReflectSlice(val)
+	case reflect.Map:
+		return cloneReflectMap(val)
+	case reflect.Pointer:
+		return cloneReflectPointer(val)
+	case reflect.Array:
+		return cloneReflectArray(val)
+	case reflect.Interface:
+		return cloneReflectInterface(val)
+	case reflect.Struct:
+		return cloneReflectStruct(val)
+	default:
+		return val
+	}
 }
 
 func cloneBlockListSources(value any) any {
-	switch typed := value.(type) {
-	case []string:
-		return slices.Clone(typed)
-	case []byte:
-		return slices.Clone(typed)
-	case []any:
-		return cloneAnySlice(typed)
-	case map[string]any:
-		return cloneAnyMap(typed)
-	case map[string]string:
-		return maps.Clone(typed)
-	default:
-		return value
+	if value == nil {
+		return nil
 	}
+
+	return cloneReflectValue(reflect.ValueOf(value)).Interface()
 }
 
 func cloneDownloadConfig(cfg types.DownloadConfiguration) types.DownloadConfiguration {

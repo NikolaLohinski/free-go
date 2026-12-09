@@ -94,12 +94,38 @@ var _ = Describe("Events", func() {
 		const bufferCap = 64
 		const totalEmitted = 70
 
-		for idx := range totalEmitted {
-			Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
-				ID:     idx,
-				Status: types.RunningStatus,
-			})).To(Succeed())
-		}
+		done := make(chan struct{})
+
+		DeferCleanup(func() {
+			cancel()
+
+			for {
+				select {
+				case <-done:
+					return
+				case _, ok := <-ch:
+					if !ok {
+						<-done
+
+						return
+					}
+				}
+			}
+		})
+
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+
+			for idx := range totalEmitted {
+				Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
+					ID:     idx,
+					Status: types.RunningStatus,
+				})).To(Succeed())
+			}
+		}()
+
+		Eventually(done).Should(BeClosed())
 
 		for idx := range bufferCap {
 			var ev types.Event
