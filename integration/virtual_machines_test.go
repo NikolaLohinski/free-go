@@ -81,46 +81,32 @@ var _ = Describe("virtual machines", Ordered, func() {
 			})
 			Expect(err).To(BeNil())
 
-			// watch events
-			isRunning := false
-			go func() {
-				defer GinkgoRecover()
-				event := <-eventStream
-				Expect(event.Error).To(BeNil())
-				Expect(string(event.Notification.Source)).To(Equal("vm"))
-				Expect(string(event.Notification.Event)).To(Equal("state_changed"))
-				Expect(event.Notification.Result).To(MatchJSON(`{
-					"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
-					"status": "` + types.RunningStatus + `"
-				}`))
-				isRunning = true
-			}()
-
 			// start the virtual machine
 			Expect(freeboxClient.StartVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
 
 			// wait for the virtual machine to be running
-			Eventually(func() bool { return isRunning }, "30s").Should(BeTrue())
-
-			// watch events
-			go func() {
-				defer GinkgoRecover()
-				event := <-eventStream
-				Expect(event.Error).To(BeNil())
-				Expect(string(event.Notification.Source)).To(Equal("vm"))
-				Expect(string(event.Notification.Event)).To(Equal("state_changed"))
-				Expect(event.Notification.Result).To(MatchJSON(`{
-					"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
-					"status": "` + types.StoppedStatus + `"
-				}`))
-				isRunning = false
-			}()
+			var event types.Event
+			Eventually(eventStream, "30s").Should(Receive(&event))
+			Expect(event.Error).To(BeNil())
+			Expect(string(event.Notification.Source)).To(Equal("vm"))
+			Expect(string(event.Notification.Event)).To(Equal("state_changed"))
+			Expect(event.Notification.Result).To(MatchJSON(`{
+				"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
+				"status": "` + types.RunningStatus + `"
+			}`))
 
 			// stop the virtual machine
 			Expect(freeboxClient.KillVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
 
 			// wait for the virtual machine to be stopped
-			Eventually(func() bool { return isRunning }, "30s").Should(BeFalse())
+			Eventually(eventStream, "30s").Should(Receive(&event))
+			Expect(event.Error).To(BeNil())
+			Expect(string(event.Notification.Source)).To(Equal("vm"))
+			Expect(string(event.Notification.Event)).To(Equal("state_changed"))
+			Expect(event.Notification.Result).To(MatchJSON(`{
+				"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
+				"status": "` + types.StoppedStatus + `"
+			}`))
 
 			// delete the virtual machine
 			Expect(freeboxClient.DeleteVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
