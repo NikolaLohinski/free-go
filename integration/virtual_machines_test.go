@@ -85,12 +85,17 @@ var _ = Describe("virtual machines", Ordered, func() {
 			}
 			listenCtx, stopListening := context.WithCancel(ctx)
 			listenCh := make(chan listenResult, 1)
-			var eventStream chan types.Event
+			var (
+				eventStream chan types.Event
+				// received tells whether the spec took the registration result;
+				// both it and the cleanup run on the Ginkgo goroutine.
+				received bool
+			)
 			// Registered before waiting for the registration, so it also owns a
 			// result that arrives after the wait below timed out.
 			DeferCleanup(func() {
 				stopListening()
-				if eventStream == nil {
+				if !received {
 					var late listenResult
 					Eventually(listenCh, "10s").Should(Receive(&late))
 					eventStream = late.stream
@@ -132,7 +137,7 @@ var _ = Describe("virtual machines", Ordered, func() {
 			}()
 			var listened listenResult
 			Eventually(listenCh, "10s").Should(Receive(&listened))
-			eventStream = listened.stream
+			received, eventStream = true, listened.stream
 			Expect(listened.err).To(BeNil())
 
 			// start the virtual machine
