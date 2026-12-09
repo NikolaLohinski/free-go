@@ -230,8 +230,10 @@ func uploadFile(ctx context.Context, fbClient client.Client, directory, filename
 
 // expectNoLeakedGoroutines snapshots the running goroutines and, once the spec
 // and every cleanup registered after this call are over, fails if a goroutine
-// started since is still running. Call it right after creating the client, so
-// the websocket and event listener teardowns run before the check.
+// started since is still running. Ginkgo runs cleanups in reverse order, so
+// call it before authenticating or opening anything: the logout, websocket,
+// event listener and scratch directory teardowns then all run before the check.
+// Creating and logging in a client starts no goroutine of its own.
 func expectNoLeakedGoroutines() {
 	ginkgo.GinkgoHelper()
 

@@ -61,6 +61,7 @@ var _ = Describe("virtual machines", Ordered, func() {
 	})
 	Context("full lifecycle for a virtual machine", func() {
 		It("should not return an error nor unexpected responses", func() {
+			// Registered first so it runs after the event listener teardown below.
 			expectNoLeakedGoroutines()
 
 			// create the virtual machine
