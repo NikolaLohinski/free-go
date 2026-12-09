@@ -1,0 +1,166 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+
+	"github.com/nikolalohinski/free-go/client"
+	"github.com/nikolalohinski/free-go/types"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/gstruct"
+)
+
+var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-resources"), func() {
+	var (
+		fbClient  client.Client
+		directory string
+		filename  string
+		filePath  string
+		content   []byte
+	)
+
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		var permissions types.Permissions
+		fbClient, permissions = newAuthenticatedClient(ctx)
+		requirePermission(permissions.Explorer, "explorer")
+
+		directory = createScratchDirectory(ctx, fbClient, "fs")
+		filename = uniqueTestName("file") + ".txt"
+		filePath = directory + "/" + filename
+		content = []byte(filename + "\n")
+
+		uploadFile(ctx, fbClient, directory, filename, content)
+	})
+
+	ginkgo.Context("listing and reading files", func() {
+		ginkgo.It("should list the scratch directory and download the file content", func(ctx ginkgo.SpecContext) {
+			files, err := fbClient.ListFiles(ctx, directory)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(files).To(gomega.ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"Name":      gomega.Equal(filename),
+				"Type":      gomega.Equal(types.FileTypeFile),
+				"SizeBytes": gomega.BeEquivalentTo(len(content)),
+			})))
+
+			file, err := fbClient.GetFile(ctx, filePath)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(file.FileName).To(gomega.Equal(filename))
+			gomega.Expect(io.ReadAll(file.Content)).To(gomega.Equal(content))
+		})
+
+		ginkgo.It("should return ErrPathNotFound when listing a missing directory", func(ctx ginkgo.SpecContext) {
+			_, err := fbClient.ListFiles(ctx, directory+"/"+uniqueTestName("missing"))
+			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
+		})
+	})
+
+	ginkgo.Context("hashing a file", func() {
+		ginkgo.It("should compute the SHA-256 of the file", func(ctx ginkgo.SpecContext) {
+			task, err := fbClient.AddHashFileTask(ctx, types.HashPayload{
+				HashType: types.HashTypeSHA256,
+				Path:     types.Base64Path(filePath),
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(task.Type).To(gomega.Equal(types.FileTaskTypeHash))
+
+			runFileSystemTask(ctx, fbClient, task)
+
+			expected := sha256.Sum256(content)
+			hash, err := fbClient.GetHashResult(ctx, task.ID)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(hash).To(gomega.Equal(hex.EncodeToString(expected[:])))
+		})
+	})
+
+	ginkgo.Context("copying, moving and removing files", func() {
+		ginkgo.It("should copy then move the file into new directories and remove the copy", func(ctx ginkgo.SpecContext) {
+			copyDirectory, err := fbClient.CreateDirectory(ctx, directory, "copy")
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			_, err = fbClient.CreateDirectory(ctx, directory, "copy")
+			gomega.Expect(err).To(gomega.MatchError(client.ErrDestinationConflict))
+
+			moveDirectory, err := fbClient.CreateDirectory(ctx, directory, "move")
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			copyTask, err := fbClient.CopyFiles(ctx, []string{filePath}, copyDirectory, types.FileCopyModeOverwrite)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(copyTask.Type).To(gomega.Equal(types.FileTaskTypeCopy))
+			runFileSystemTask(ctx, fbClient, copyTask)
+
+			copied, err := fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(copied.SizeBytes).To(gomega.BeEquivalentTo(len(content)))
+
+			moveTask, err := fbClient.MoveFiles(ctx, []string{filePath}, moveDirectory, types.FileMoveModeOverwrite)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(moveTask.Type).To(gomega.Equal(types.FileTaskTypeMove))
+			runFileSystemTask(ctx, fbClient, moveTask)
+
+			_, err = fbClient.GetFileInfo(ctx, filePath)
+			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
+
+			_, err = fbClient.GetFileInfo(ctx, moveDirectory+"/"+filename)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			removeTask, err := fbClient.RemoveFiles(ctx, []string{copyDirectory + "/" + filename})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(removeTask.Type).To(gomega.Equal(types.FileTaskTypeRemove))
+			runFileSystemTask(ctx, fbClient, removeTask)
+
+			_, err = fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
+			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
+		})
+	})
+
+	ginkgo.Context("managing filesystem tasks", func() {
+		ginkgo.It("should list, read, update and delete a task", func(ctx ginkgo.SpecContext) {
+			task, err := fbClient.AddHashFileTask(ctx, types.HashPayload{
+				HashType: types.HashTypeMD5,
+				Path:     types.Base64Path(filePath),
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			tasks, err := fbClient.ListFileSystemTasks(ctx)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(tasks).To(gomega.ContainElement(gomega.HaveField("ID", task.ID)))
+
+			// A tiny file is hashed almost instantly, so the task may already
+			// be done when the pause request reaches the Freebox.
+			paused, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
+				State: types.FileTaskStatePaused,
+			})
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(paused.ID).To(gomega.Equal(task.ID))
+			gomega.Expect(paused.State).To(gomega.BeElementOf(types.FileTaskStatePaused, types.FileTaskStateDone))
+
+			if paused.State == types.FileTaskStatePaused {
+				resumed, err := fbClient.UpdateFileSystemTask(ctx, task.ID, types.FileSytemTaskUpdate{
+					State: types.FileTaskStateRunning,
+				})
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				gomega.Expect(resumed.State).ToNot(gomega.Equal(types.FileTaskStatePaused))
+			}
+
+			finished := waitForFileSystemTask(ctx, fbClient, task.ID)
+			gomega.Expect(finished.State).To(gomega.Equal(types.FileTaskStateDone))
+
+			read, err := fbClient.GetFileSystemTask(ctx, task.ID)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(read).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"ID":    gomega.Equal(task.ID),
+				"Type":  gomega.Equal(types.FileTaskTypeHash),
+				"State": gomega.Equal(types.FileTaskStateDone),
+			}))
+
+			gomega.Expect(fbClient.DeleteFileSystemTask(ctx, task.ID)).To(gomega.Succeed())
+
+			_, err = fbClient.GetFileSystemTask(ctx, task.ID)
+			gomega.Expect(err).To(gomega.MatchError(client.ErrTaskNotFound))
+		})
+	})
+})
