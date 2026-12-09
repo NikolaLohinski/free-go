@@ -336,7 +336,16 @@ Then, you should be able to run:
 mage go:integration
 ```
 
-Specs that write to the Freebox are labeled `mutating`, plus `own-resources` (they create and remove `free-go-e2e-` resources) or `global-config` (serial round-trips that restore the original settings). Select them with Ginkgo's `--label-filter`, for example `ginkgo -tags=integration --label-filter='!global-config' ./integration`.
+**Warning:** the unfiltered suite writes to the Freebox. Besides the labeled specs below, the older port forwarding, file management and virtual machine specs are unlabeled and also create (and remove) resources.
+
+New specs that write to the Freebox carry the `mutating` label plus one of:
+* `own-resources`: create and remove their own `free-go-e2e-` resources. Run them alone with `ginkgo -tags=integration --label-filter='own-resources' ./integration` ;
+* `global-config`: serial round-trips of Freebox-wide settings that restore the original values. Run them alone with `ginkgo -tags=integration --label-filter='global-config' ./integration`.
+
+Some writes stay skipped unless explicitly enabled:
+* `FREEBOX_E2E_DHCP_LEASE_IP`: an unused address inside the DHCP pool, required by the static lease spec ;
+* `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
+* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the device-wide upload task cleanup.
 
 ## About
 
