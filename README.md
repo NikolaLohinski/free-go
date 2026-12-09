@@ -336,6 +336,8 @@ Then, you should be able to run:
 mage go:integration
 ```
 
+Specs that write to the Freebox are labeled `mutating`, plus `own-resources` (they create and remove `free-go-e2e-` resources) or `global-config` (serial round-trips that restore the original settings). Select them with Ginkgo's `--label-filter`, for example `ginkgo -tags=integration --label-filter='!global-config' ./integration`.
+
 ## About
 
 This project aims to provide the base Go components to create a `terraform` provider for the Freebox Delta to be able to leverage its VMs scheduling capabilities via infrastructure as code. It also aims to reach feature parity with [`juju2013/go-freebox`](https://github.com/juju2013/go-freebox), [`moul/go-freebox`](https://github.com/moul/go-freebox) and eventually [`hacf-fr/freebox-api`](https://github.com/hacf-fr/freebox-api) but with actual unit tests, maximal code coverage and integration testing.
