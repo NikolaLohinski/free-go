@@ -177,6 +177,10 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 		ginkgo.It("should toggle BitTorrent peer exchange and restore the original configuration", func(ctx ginkgo.SpecContext) {
 			requirePermission(permissions.Downloader, "downloader")
 
+			if !envOptIn(downloadNoSavedNNTPPasswordEnv) {
+				ginkgo.Skip(fmt.Sprintf("the NNTP password is write-only and cannot be read back to restore it: set %q to \"true\" only if no NNTP password is saved", downloadNoSavedNNTPPasswordEnv))
+			}
+
 			original, err := fbClient.GetDownloadConfiguration(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
@@ -233,7 +237,10 @@ var _ = ginkgo.Describe("global configuration round-trips", ginkgo.Serial, ginkg
 	})
 })
 
-const netshareNoSavedPasswordEnv = "FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD"
+const (
+	netshareNoSavedPasswordEnv     = "FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD"
+	downloadNoSavedNNTPPasswordEnv = "FREEBOX_E2E_DOWNLOAD_NO_SAVED_NNTP_PASSWORD"
+)
 
 // skipUnlessNetsharePasswordIsUnset skips Samba and AFP writes unless the
 // operator states that no password is saved for the service. The client
