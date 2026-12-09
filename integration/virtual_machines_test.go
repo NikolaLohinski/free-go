@@ -84,25 +84,20 @@ var _ = Describe("virtual machines", Ordered, func() {
 				err    error
 			}
 			listenCtx, stopListening := context.WithCancel(ctx)
-			DeferCleanup(stopListening)
 			listenCh := make(chan listenResult, 1)
-			go func() {
-				defer GinkgoRecover()
-
-				stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
-					{
-						Source: "vm",
-						Name:   "state_changed",
-					},
-				})
-				listenCh <- listenResult{stream: stream, err: err}
-			}()
-			var listened listenResult
-			Eventually(listenCh, "10s").Should(Receive(&listened))
-			Expect(listened.err).To(BeNil())
-			eventStream := listened.stream
+			var eventStream chan types.Event
+			// Registered before waiting for the registration, so it also owns a
+			// result that arrives after the wait below timed out.
 			DeferCleanup(func() {
 				stopListening()
+				if eventStream == nil {
+					var late listenResult
+					Eventually(listenCh, "10s").Should(Receive(&late))
+					eventStream = late.stream
+				}
+				if eventStream == nil {
+					return
+				}
 				// Drain the events sent while the listener shuts down without
 				// losing any, until the stream is closed.
 				Eventually(func(g Gomega) {
@@ -124,6 +119,21 @@ var _ = Describe("virtual machines", Ordered, func() {
 					}
 				}, "10s").Should(Succeed())
 			})
+			go func() {
+				defer GinkgoRecover()
+
+				stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
+					{
+						Source: "vm",
+						Name:   "state_changed",
+					},
+				})
+				listenCh <- listenResult{stream: stream, err: err}
+			}()
+			var listened listenResult
+			Eventually(listenCh, "10s").Should(Receive(&listened))
+			eventStream = listened.stream
+			Expect(listened.err).To(BeNil())
 
 			// start the virtual machine
 			Expect(freeboxClient.StartVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
