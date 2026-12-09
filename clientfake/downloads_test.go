@@ -40,6 +40,56 @@ var _ = Describe("Downloads", func() {
 		Expect(seeded.MaxDownloadingTasks).To(Equal(2))
 	})
 
+	It("deep-clones BlockList.Sources across seed, update, and get", func() {
+		inputSources := []any{
+			map[string]any{
+				"url":  "https://example.com/list1.txt",
+				"tags": []string{"ads", "trackers"},
+			},
+		}
+
+		cfg := types.DownloadConfiguration{
+			MaxDownloadingTasks: 3,
+			BlockList:           types.DlBlockListConfig{Sources: inputSources},
+		}
+
+		updated, err := fake.UpdateDownloadConfiguration(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Mutate the input after UpdateDownloadConfiguration.
+		inputEntry := inputSources[0].(map[string]any)
+		inputEntry["url"] = "https://mutated-input.example.com"
+		inputEntry["tags"].([]string)[0] = "mutated-input-tag"
+
+		// Mutate the returned copy from UpdateDownloadConfiguration.
+		updatedEntry := updated.BlockList.Sources.([]any)[0].(map[string]any)
+		updatedEntry["url"] = "https://mutated-return.example.com"
+		updatedEntry["tags"].([]string)[1] = "mutated-return-tag"
+
+		fetched, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		fetchedEntry := fetched.BlockList.Sources.([]any)[0].(map[string]any)
+		Expect(fetchedEntry["url"]).To(Equal("https://example.com/list1.txt"))
+		Expect(fetchedEntry["tags"]).To(Equal([]string{"ads", "trackers"}))
+
+		// Mutate the returned copy from GetDownloadConfiguration and verify stored state is unaffected.
+		fetchedEntry["url"] = "https://mutated-get.example.com"
+		refetched, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(refetched.BlockList.Sources.([]any)[0].(map[string]any)["url"]).To(Equal("https://example.com/list1.txt"))
+
+		// Verify SeedDownloadConfiguration also clones input slices.
+		seededSources := []string{"https://example.com/seed.txt"}
+		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: seededSources},
+		})
+		seededSources[0] = "https://mutated-seed.example.com"
+
+		afterSeed, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(afterSeed.BlockList.Sources).To(Equal([]string{"https://example.com/seed.txt"}))
+	})
+
 	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {
 		_, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
 			DownloadURLs: []string{"https://example.com/a", "https://example.com/b"},

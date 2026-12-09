@@ -114,6 +114,29 @@ var _ = Describe("Filesystem", func() {
 			Expect(errors.Is(errs[0], context.Canceled)).To(BeTrue())
 		})
 
+		It("stops and yields a context error when canceled after the first yielded entry", func() {
+			iterCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			var names []string
+			var errs []error
+
+			for info, err := range fake.ListFiles(iterCtx, "/Freebox/list") {
+				if err != nil {
+					errs = append(errs, err)
+
+					continue
+				}
+
+				names = append(names, info.Name)
+				cancel()
+			}
+
+			Expect(names).To(Equal([]string{"a.txt"}))
+			Expect(errs).To(HaveLen(1))
+			Expect(errors.Is(errs[0], context.Canceled)).To(BeTrue())
+		})
+
 		It("yields injected error hook failures", func() {
 			injected := errors.New("list boom")
 			fake.SetMethodErrorOnce("ListFiles", injected)
@@ -237,9 +260,19 @@ var _ = Describe("Filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.GetHashResult(ctx, copyHashTask.ID)).To(Equal(overrideDigest))
 
-		fake.SeedFile("/Freebox/file-copy.bin", content, "application/octet-stream")
+		_, err = fake.MoveFiles(ctx, []string{"/Freebox/file-copy.bin"}, "/Freebox/file-moved.bin", types.FileMoveModeOverwrite)
+		Expect(err).NotTo(HaveOccurred())
+
+		moveHashTask, err := fake.AddHashFileTask(ctx, types.HashPayload{
+			Path:     types.Base64Path("/Freebox/file-moved.bin"),
+			HashType: types.HashTypeSHA256,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fake.GetHashResult(ctx, moveHashTask.ID)).To(Equal(overrideDigest))
+
+		fake.SeedFile("/Freebox/file-moved.bin", content, "application/octet-stream")
 		rehashTask, err := fake.AddHashFileTask(ctx, types.HashPayload{
-			Path:     types.Base64Path("/Freebox/file-copy.bin"),
+			Path:     types.Base64Path("/Freebox/file-moved.bin"),
 			HashType: types.HashTypeSHA256,
 		})
 		Expect(err).NotTo(HaveOccurred())

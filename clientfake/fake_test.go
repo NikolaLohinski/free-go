@@ -13,6 +13,8 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+var _ client.Client = (*clientfake.Fake)(nil)
+
 type stubHTTPClient struct{}
 
 func (stubHTTPClient) Do(*http.Request) (*http.Response, error) {
@@ -24,11 +26,6 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
-	})
-
-	It("satisfies client.Client at compile time", func() {
-		var iface client.Client = clientfake.New()
-		Expect(iface).NotTo(BeNil())
 	})
 
 	It("applies functional options and deterministic clock", func() {

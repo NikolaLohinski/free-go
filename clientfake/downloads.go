@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/url"
 	goPath "path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,12 +26,51 @@ type downloadEntry struct {
 	fileKeys []string
 }
 
+func cloneAnySlice(items []any) []any {
+	cloned := make([]any, len(items))
+
+	for idx, item := range items {
+		cloned[idx] = cloneBlockListSources(item)
+	}
+
+	return cloned
+}
+
+func cloneAnyMap(items map[string]any) map[string]any {
+	cloned := make(map[string]any, len(items))
+
+	for key, item := range items {
+		cloned[key] = cloneBlockListSources(item)
+	}
+
+	return cloned
+}
+
+func cloneBlockListSources(value any) any {
+	switch typed := value.(type) {
+	case []string:
+		return slices.Clone(typed)
+	case []byte:
+		return slices.Clone(typed)
+	case []any:
+		return cloneAnySlice(typed)
+	case map[string]any:
+		return cloneAnyMap(typed)
+	case map[string]string:
+		return maps.Clone(typed)
+	default:
+		return value
+	}
+}
+
 func cloneDownloadConfig(cfg types.DownloadConfiguration) types.DownloadConfiguration {
 	out := cfg
 	if cfg.Throttling.Schedule != nil {
 		out.Throttling.Schedule = make([]types.DlThrottlingMode, len(cfg.Throttling.Schedule))
 		copy(out.Throttling.Schedule, cfg.Throttling.Schedule)
 	}
+
+	out.BlockList.Sources = cloneBlockListSources(cfg.BlockList.Sources)
 
 	return out
 }

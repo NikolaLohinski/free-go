@@ -1,8 +1,11 @@
 package clientfake_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gleak"
@@ -18,3 +21,20 @@ var _ = BeforeEach(func() {
 		Eventually(gleak.Goroutines).WithContext(ctx).ShouldNot(gleak.HaveLeaked(existing))
 	}, gleak.Goroutines())
 })
+
+func expectEventChannelClosed(ch <-chan types.Event) {
+	GinkgoHelper()
+
+	Eventually(func() error {
+		select {
+		case ev, ok := <-ch:
+			if ok {
+				return StopTrying(fmt.Sprintf("unexpected event received before channel closed: %+v", ev))
+			}
+
+			return nil
+		default:
+			return errors.New("event channel is still open")
+		}
+	}).Should(Succeed())
+}

@@ -17,9 +17,11 @@ type eventSubscriber struct {
 }
 
 // ListenEvents subscribes to fake WebSocket events matching any of the
-// requested EventDescription filters. When ctx is canceled, the subscriber is
-// unregistered and the returned channel is closed without leaving a parked
-// goroutine behind.
+// requested EventDescription filters (or all events when events is empty).
+// Each subscriber receives a 64-slot buffered channel; events emitted while
+// the buffer is full are dropped without blocking. When ctx is canceled, the
+// subscriber is unregistered and the returned channel is closed without
+// leaving a parked goroutine behind.
 func (f *Fake) ListenEvents(ctx context.Context, events []types.EventDescription) (chan types.Event, error) {
 	if err := f.checkError(ctx, "ListenEvents"); err != nil {
 		return nil, err
@@ -65,7 +67,8 @@ func (f *Fake) ListenEvents(ctx context.Context, events []types.EventDescription
 }
 
 // EmitEvent marshals result into a successful WebSocketNotification matching
-// desc and delivers it to all matching active subscribers.
+// desc and delivers it nonblockingly into each matching active subscriber's
+// 64-slot buffer, dropping the event for any subscriber whose buffer is full.
 func (f *Fake) EmitEvent(desc types.EventDescription, result any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
@@ -87,8 +90,9 @@ func (f *Fake) EmitEvent(desc types.EventDescription, result any) error {
 	return nil
 }
 
-// EmitRawEvent delivers a pre-constructed Event to all active subscribers
-// whose filter matches desc.
+// EmitRawEvent delivers a pre-constructed Event nonblockingly into each
+// matching active subscriber's 64-slot buffer, dropping the event for any
+// subscriber whose buffer is full.
 func (f *Fake) EmitRawEvent(desc types.EventDescription, event types.Event) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

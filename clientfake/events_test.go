@@ -9,6 +9,7 @@ import (
 	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gleak"
 )
 
 var _ = Describe("Events", func() {
@@ -46,11 +47,16 @@ var _ = Describe("Events", func() {
 		ctx2, cancel2 := context.WithCancel(context.Background())
 		defer cancel2()
 
+		beforeSub := gleak.Goroutines()
+
 		vmOnlyCh, err := fake.ListenEvents(ctx1, []types.EventDescription{vmDesc})
 		Expect(err).NotTo(HaveOccurred())
 
 		allCh, err := fake.ListenEvents(ctx2, nil)
 		Expect(err).NotTo(HaveOccurred())
+
+		// ListenEvents must not park extra goroutines while subscriptions are active.
+		Expect(gleak.Goroutines()).NotTo(gleak.HaveLeaked(beforeSub))
 
 		Expect(fake.EmitEvent(diskDesc, types.VmDiskTask{ID: 7, Done: true})).To(Succeed())
 		Expect(fake.EmitEvent(vmDesc, types.VmStateChange{ID: 3, Status: types.RunningStatus})).To(Succeed())
@@ -71,18 +77,43 @@ var _ = Describe("Events", func() {
 		cancel1()
 		cancel2()
 
-		Eventually(func() bool {
-			_, ok := <-vmOnlyCh
-
-			return !ok
-		}).Should(BeTrue())
-
-		Eventually(func() bool {
-			_, ok := <-allCh
-
-			return !ok
-		}).Should(BeTrue())
+		expectEventChannelClosed(vmOnlyCh)
+		expectEventChannelClosed(allCh)
 
 		fake.EmitRawEvent(vmDesc, types.Event{Error: errors.New("late")})
+	})
+
+	It("drops excess events without blocking when a subscriber's 64-slot buffer is full", func() {
+		vmDesc := types.EventDescription{Source: types.EventSourceVM, Name: types.EventStateChanged}
+		subCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		ch, err := fake.ListenEvents(subCtx, []types.EventDescription{vmDesc})
+		Expect(err).NotTo(HaveOccurred())
+
+		const bufferCap = 64
+		const totalEmitted = 70
+
+		for idx := range totalEmitted {
+			Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
+				ID:     idx,
+				Status: types.RunningStatus,
+			})).To(Succeed())
+		}
+
+		for idx := range bufferCap {
+			var ev types.Event
+			Eventually(ch).Should(Receive(&ev))
+
+			var change types.VmStateChange
+			Expect(json.Unmarshal(ev.Notification.Result, &change)).To(Succeed())
+			Expect(change.ID).To(Equal(idx))
+		}
+
+		// Overflow events beyond the 64-slot buffer were dropped.
+		Consistently(ch, "20ms", "5ms").ShouldNot(Receive())
+
+		cancel()
+		expectEventChannelClosed(ch)
 	})
 })

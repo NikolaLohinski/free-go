@@ -101,11 +101,7 @@ var _ = Describe("Virtual Disks", func() {
 		Expect(resized.VirtualSize).To(Equal(int64(20_001_024)))
 
 		cancel()
-		Eventually(func() bool {
-			_, ok := <-evCh
-
-			return !ok
-		}).Should(BeTrue())
+		expectEventChannelClosed(evCh)
 
 		// SeedVirtualDisk creates backing file too.
 		fake.SeedVirtualDisk("/Freebox/VMs/seeded.raw", types.VirtualDiskInfo{

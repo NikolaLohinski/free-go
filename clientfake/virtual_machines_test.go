@@ -104,11 +104,7 @@ var _ = Describe("Virtual Machines", func() {
 		Eventually(evCh).Should(Receive(&ev))
 
 		cancel()
-		Eventually(func() bool {
-			_, ok := <-evCh
-
-			return !ok
-		}).Should(BeTrue())
+		expectEventChannelClosed(evCh)
 
 		Expect(fake.DeleteVirtualMachine(ctx, vm.ID)).To(Succeed())
 		_, err = fake.GetVirtualMachine(ctx, vm.ID)
