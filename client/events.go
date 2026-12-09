@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/nikolalohinski/free-go/types"
@@ -44,23 +45,33 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 		registerActionPayload.Events[i] = fmt.Sprintf("%s_%s", event.Source, event.Name)
 	}
 
-	if err := ws.WriteJSON(registerActionPayload); err != nil {
-		ws.Close()
+	// The registration write and read do not watch ctx, so an expired deadline
+	// is what unblocks them once ctx is done.
+	interrupted := make(chan struct{})
+	stopInterrupting := context.AfterFunc(ctx, func() {
+		_ = ws.NetConn().SetDeadline(time.Now())
+		close(interrupted)
+	})
+	err = register(ws, registerActionPayload)
 
-		return nil, fmt.Errorf("failed to register action: %w", err)
+	if !stopInterrupting() {
+		<-interrupted
+
+		if err != nil {
+			ws.Close()
+
+			return nil, fmt.Errorf("stopped registering to the %q websocket notifications: %w: %w", registerActionPayload.Events, ctx.Err(), err)
+		}
+
+		// Registered before the deadline hit: lift it, so the listener below
+		// sees the canceled ctx and closes the websocket gracefully.
+		_ = ws.NetConn().SetDeadline(time.Time{})
 	}
 
-	var response registerResponse
-	if err := ws.ReadJSON(&response); err != nil {
+	if err != nil {
 		ws.Close()
 
-		return nil, fmt.Errorf("failed to read register response from websocket: %w", err)
-	}
-
-	if !response.Success {
-		ws.Close()
-
-		return nil, fmt.Errorf("registering to websocket notifications failed with error %s: %s", response.ErrorCode, response.Message)
+		return nil, err
 	}
 
 	channel := make(chan types.Event, 10)
@@ -111,6 +122,23 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 	}()
 
 	return channel, nil
+}
+
+func register(ws *websocket.Conn, payload registerAction) error {
+	if err := ws.WriteJSON(payload); err != nil {
+		return fmt.Errorf("failed to register action: %w", err)
+	}
+
+	var response registerResponse
+	if err := ws.ReadJSON(&response); err != nil {
+		return fmt.Errorf("failed to read register response from websocket: %w", err)
+	}
+
+	if !response.Success {
+		return fmt.Errorf("registering to websocket notifications failed with error %s: %s", response.ErrorCode, response.Message)
+	}
+
+	return nil
 }
 
 func waitEventNotification(ctx context.Context, ws *websocket.Conn, action types.WebSocketAction) (*types.WebSocketNotification, error) {

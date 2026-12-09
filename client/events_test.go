@@ -3,8 +3,11 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 	. "github.com/onsi/ginkgo/v2"
@@ -31,9 +34,13 @@ var _ = Describe("events", func() {
 
 		returnedChannel = new(chan types.Event)
 		returnedErr     = new(error)
+		listenDuration  time.Duration
+		// listened is closed once ListenEvents has returned.
+		listened chan struct{}
 	)
 	BeforeEach(func() {
 		ctx, cancelContext = context.WithCancel(context.Background())
+		listened = make(chan struct{})
 		server = ghttp.NewServer()
 		DeferCleanup(server.Close)
 
@@ -48,7 +55,10 @@ var _ = Describe("events", func() {
 		*sessionToken = setupLoginFlow(server)
 	})
 	JustBeforeEach(func() {
+		start := time.Now()
 		*returnedChannel, *returnedErr = freeboxClient.ListenEvents(ctx, *events)
+		listenDuration = time.Since(start)
+		close(listened)
 	})
 	Context("default", func() {
 		BeforeEach(func() {
@@ -115,6 +125,9 @@ var _ = Describe("events", func() {
 	})
 	Context("when the context is canceled before receiving a notification", func() {
 		BeforeEach(func() {
+			// The handler may outlive the spec, so it uses this spec's values
+			// rather than the variables the next spec reassigns.
+			cancel, registered := cancelContext, listened
 			*events = []types.EventDescription{
 				{
 					Source: "foo",
@@ -143,7 +156,10 @@ var _ = Describe("events", func() {
 					"success": true
 				}`))).To(BeNil())
 
-				cancelContext()
+				// Cancel only once registration is over: a cancellation while the
+				// client still reads the reply interrupts the registration.
+				Eventually(registered, "5s").Should(BeClosed())
+				cancel()
 
 				_, _, err = ws.ReadMessage()
 				Expect(websocket.IsCloseError(err, websocket.CloseNormalClosure)).To(BeTrue(), fmt.Sprintf("websocket should have been closed by client, got: %v", err))
@@ -256,6 +272,48 @@ var _ = Describe("events", func() {
 		})
 		It("should return an error", func() {
 			Expect(*returnedErr).ToNot(BeNil())
+		})
+	})
+	Context("when the context is canceled while waiting for the registration reply", func() {
+		const withheldReplyTimeout = 5 * time.Second
+		var serverReadErr chan error
+		BeforeEach(func() {
+			*events = []types.EventDescription{
+				{
+					Source: "foo",
+					Name:   "bar",
+				},
+			}
+			serverReadErr = make(chan error, 1)
+			readErr, cancel := serverReadErr, cancelContext
+			server.AppendHandlers(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				Expect(err).To(BeNil())
+				defer ws.Close()
+
+				messageType, _, err := ws.ReadMessage()
+				Expect(err).To(BeNil())
+				Expect(messageType).To(Equal(websocket.TextMessage))
+
+				// Withhold the registration reply and cancel while the client waits for it.
+				cancel()
+
+				Expect(ws.SetReadDeadline(time.Now().Add(withheldReplyTimeout))).To(Succeed())
+				_, _, err = ws.ReadMessage()
+				readErr <- err
+			})
+		})
+		It("should return the context error promptly and close the connection", func() {
+			Expect(*returnedErr).To(MatchError(context.Canceled))
+			Expect(*returnedErr).To(MatchError(ContainSubstring(`["foo_bar"]`)))
+			Expect(*returnedChannel).To(BeNil())
+			Expect(listenDuration).To(BeNumerically("<", withheldReplyTimeout/2))
+
+			var err error
+			Eventually(serverReadErr, withheldReplyTimeout).Should(Receive(&err))
+			var netErr net.Error
+			Expect(errors.As(err, &netErr) && netErr.Timeout()).To(BeFalse(), "the server should see the client close the connection, not its read deadline: %v", err)
+			Expect(err).To(HaveOccurred())
 		})
 	})
 	Context("when registering for notifications returns an unexpected result", func() {
