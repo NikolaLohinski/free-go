@@ -309,7 +309,7 @@ At the time of this writing, generating credentials can only be done via the Fre
   mage
   ```
 
-### Tests
+### Testing
 
 To run the unit tests:
 
@@ -323,16 +323,24 @@ To generate and open a coverage report:
 mage go:cover
 ```
 
-To run the integration tests, you will first need the following environment variables defined:
-* `FREEBOX_ENDPOINT`: IP Address or DNS name to reach out to your Freebox. Usually `mafreebox.freebox.fr` works ;
-* `FREEBOX_VERSION`: API version of the freebox you want to run against. For example `v10` ;
-* `FREEBOX_APP_ID`: The ID of the application you created to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
-* `FREEBOX_TOKEN`: The private token to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
+To run the real-Freebox integration tests (`//go:build integration`), define the required environment variables:
 
-Then, you should be able to run:
+* `FREEBOX_ENDPOINT`: IP address or DNS name of your Freebox (e.g. `mafreebox.freebox.fr`).
+* `FREEBOX_VERSION`: API version to target (e.g. `v10` or `latest`).
+* `FREEBOX_APP_ID`: Application ID registered with the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)).
+* `FREEBOX_TOKEN`: Private app token for authenticating to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)).
+* `FREEBOX_ROOT` *(optional)*: Root disk name used for filesystem and VM disk tests (defaults to `Freebox`).
+
+Then run:
 
 ```shell
 mage go:integration
+```
+
+To compile-check the integration suite without a Freebox device:
+
+```shell
+go test -tags=integration -c -o /dev/null ./integration
 ```
 
 ## About

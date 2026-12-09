@@ -51,16 +51,17 @@ var _ = ginkgo.Describe("virtual machines read-only scenarios", func() {
 	})
 
 	ginkgo.Context("listing VMs and inspecting virtual disk info", func() {
-		ginkgo.It("should list VMs and inspect an existing VM disk when present", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should list VMs and inspect an existing stopped VM disk when present", func(ctx ginkgo.SpecContext) {
 			vms, err := fbClient.ListVirtualMachines(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			for _, vm := range vms {
-				if vm.DiskPath == "" {
+			for _, machine := range vms {
+				// Running VMs hold a QEMU lock on their qcow2 image, causing vm/disk/info/ to fail.
+				if machine.Status != types.StoppedStatus || machine.DiskPath == "" {
 					continue
 				}
 
-				diskInfo, err := fbClient.GetVirtualDiskInfo(ctx, string(vm.DiskPath))
+				diskInfo, err := fbClient.GetVirtualDiskInfo(ctx, string(machine.DiskPath))
 				gomega.Expect(err).ToNot(gomega.HaveOccurred())
 				gomega.Expect(diskInfo).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
 					"Type":        gomega.Or(gomega.Equal(types.RawDisk), gomega.Equal(types.QCow2Disk)),
