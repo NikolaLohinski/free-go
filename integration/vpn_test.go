@@ -17,20 +17,18 @@ import (
 	"github.com/onsi/gomega/gstruct"
 )
 
-var _ = ginkgo.Describe("vpn scenarios", func() {
+var _ = ginkgo.Describe("vpn scenarios", ginkgo.Label("mutating", "own-resources"), func() {
 	var fbClient client.Client
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		requireWriteOptIn()
+
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Settings, "settings")
 	})
 
-	ginkgo.Context("full lifecycle of a VPN user", ginkgo.Label("mutating", "own-resources"), func() {
-		ginkgo.BeforeEach(func() {
-			requireWriteOptIn()
-		})
-
+	ginkgo.Context("full lifecycle of a VPN user", func() {
 		ginkgo.It("should create, read, update, list, download the client config of and delete a user", func(ctx ginkgo.SpecContext) {
 			login := uniqueTestName("vpn")
 			reservation := unusedVPNReservation(ctx, fbClient)
