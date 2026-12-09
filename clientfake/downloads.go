@@ -54,14 +54,36 @@ func cloneReflectMap(val reflect.Value) reflect.Value {
 	return out
 }
 
+func resolveSettableField(root reflect.Value, index []int) (reflect.Value, bool) {
+	cur := root
+
+	for _, step := range index[:len(index)-1] {
+		cur = cur.Field(step)
+		if cur.Kind() == reflect.Pointer {
+			return reflect.Value{}, false
+		}
+	}
+
+	leaf := cur.Field(index[len(index)-1])
+	if !leaf.CanSet() {
+		return reflect.Value{}, false
+	}
+
+	return leaf, true
+}
+
 func cloneReflectStruct(val reflect.Value) reflect.Value {
 	out := reflect.New(val.Type()).Elem()
 	out.Set(val)
 
-	for idx := range val.NumField() {
-		field := out.Field(idx)
-		if field.CanSet() {
-			field.Set(cloneReflectValue(val.Field(idx)))
+	for _, field := range reflect.VisibleFields(val.Type()) {
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			continue
+		}
+
+		dstField, ok := resolveSettableField(out, field.Index)
+		if ok {
+			dstField.Set(cloneReflectValue(val.FieldByIndex(field.Index)))
 		}
 	}
 
@@ -86,7 +108,7 @@ func cloneReflectPointer(val reflect.Value) reflect.Value {
 	out := reflect.New(val.Type().Elem())
 	out.Elem().Set(cloneReflectValue(val.Elem()))
 
-	return out
+	return out.Convert(val.Type())
 }
 
 func cloneReflectInterface(val reflect.Value) reflect.Value {

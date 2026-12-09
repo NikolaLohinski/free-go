@@ -134,6 +134,53 @@ var _ = Describe("Downloads", func() {
 		typedNilMap, ok := fetchedNilMap.BlockList.Sources.(map[string]any)
 		Expect(ok).To(BeTrue())
 		Expect(typedNilMap).To(BeNil())
+
+		// Verify defined pointer types preserve their exact dynamic type and isolate mutations.
+		type namedSourcesPtr *[]string
+
+		ptrSlice := []string{"https://example.com/ptr.txt"}
+		inputPtr := namedSourcesPtr(&ptrSlice)
+		updatedPtr, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: inputPtr},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		ptrSlice[0] = "https://mutated-input-ptr.example.com"
+		returnedPtr, ok := updatedPtr.BlockList.Sources.(namedSourcesPtr)
+		Expect(ok).To(BeTrue())
+		(*returnedPtr)[0] = "https://mutated-return-ptr.example.com"
+
+		fetchedPtrCfg, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		fetchedPtr, ok := fetchedPtrCfg.BlockList.Sources.(namedSourcesPtr)
+		Expect(ok).To(BeTrue())
+		Expect(*fetchedPtr).To(Equal([]string{"https://example.com/ptr.txt"}))
+
+		// Verify exported fields promoted through unexported embedded structs are deep-cloned.
+		type unexportedEmbedded struct {
+			Items []string
+		}
+
+		type promotedSources struct {
+			unexportedEmbedded
+		}
+
+		embeddedInput := promotedSources{
+			unexportedEmbedded: unexportedEmbedded{
+				Items: []string{"https://example.com/promoted.txt"},
+			},
+		}
+		updatedEmbedded, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: embeddedInput},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		embeddedInput.Items[0] = "https://mutated-input-embedded.example.com"
+		updatedEmbedded.BlockList.Sources.(promotedSources).Items[0] = "https://mutated-return-embedded.example.com"
+
+		fetchedEmbeddedCfg, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fetchedEmbeddedCfg.BlockList.Sources.(promotedSources).Items).To(Equal([]string{"https://example.com/promoted.txt"}))
 	})
 
 	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {
