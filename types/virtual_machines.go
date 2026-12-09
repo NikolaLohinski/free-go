@@ -80,11 +80,11 @@ func unmarshalPortsField(field string, data json.RawMessage) ([]string, error) {
 			return []string{}, nil
 		}
 
-		return nil, fmt.Errorf("received unexpected non-empty object for %s: '%s'", field, string(data))
+		return nil, fmt.Errorf("received unexpected non-empty object for %s: %q", field, string(data))
 	}
 
 	return nil, fmt.Errorf(
-		"received unexpected value for %s: neither list of strings nor empty object: '%s'",
+		"received unexpected value for %s: neither list of strings nor empty object: %q",
 		field,
 		string(data),
 	)
