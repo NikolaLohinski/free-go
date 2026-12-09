@@ -13,6 +13,7 @@ import (
 	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gleak"
 )
 
 var (
@@ -52,6 +53,10 @@ func init() {
 
 	freeboxClient = MustReturn(client.New(endpoint, version))
 }
+
+var _ = BeforeSuite(func() {
+	gleak.IgnoreGinkgoParallelClient()
+})
 
 func TestClient(t *testing.T) {
 	RegisterFailHandler(Fail)
