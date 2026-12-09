@@ -20,6 +20,14 @@ const (
 	virtualDiskResize    int64 = 2 << 30
 	virtualMachineMemory int64 = 512
 	vmStateTimeout             = 60 * time.Second
+
+	// virtualDiskResizeTolerance bounds how much larger than requested the
+	// reported virtual size of a resized disk may be.
+	virtualDiskResizeTolerance int64 = 1 << 20
+
+	// vmNoMemoryCode is returned by a VM start when the Freebox lacks free
+	// memory, typically because other VMs are running.
+	vmNoMemoryCode = "nomem"
 )
 
 var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.Label("mutating", "own-resources"), func() {
@@ -69,7 +77,13 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 
 			info, err = fbClient.GetVirtualDiskInfo(ctx, diskPath)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(info.VirtualSize).To(gomega.Equal(virtualDiskResize))
+			// The Freebox reports a slightly larger virtual size after a
+			// resize (4 KiB more was observed for a 2 GiB target), so only
+			// require the requested size within a small tolerance.
+			gomega.Expect(info.VirtualSize).To(gomega.And(
+				gomega.BeNumerically(">=", virtualDiskResize),
+				gomega.BeNumerically("<=", virtualDiskResize+virtualDiskResizeTolerance),
+			))
 
 			payload := virtualMachinePayload(diskPath)
 			created := createVirtualMachine(ctx, fbClient, payload)
@@ -113,7 +127,14 @@ var _ = ginkgo.Describe("virtual machine and disk lifecycle scenarios", ginkgo.L
 			diskPath := createVirtualDisk(ctx, fbClient, directory)
 			created := createVirtualMachine(ctx, fbClient, virtualMachinePayload(diskPath))
 
-			gomega.Expect(fbClient.StartVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
+			err := fbClient.StartVirtualMachine(ctx, created.ID)
+
+			var apiErr *client.APIError
+			if errors.As(err, &apiErr) && apiErr.Code == vmNoMemoryCode {
+				ginkgo.Skip(fmt.Sprintf("the Freebox has not enough free memory to start a %d MiB VM (error code %q): stop other VMs to run this spec", virtualMachineMemory, apiErr.Code))
+			}
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
 			waitForVirtualMachineStatus(ctx, fbClient, created.ID, types.RunningStatus, vmStateTimeout)
 
 			gomega.Expect(fbClient.StopVirtualMachine(ctx, created.ID)).To(gomega.Succeed())
