@@ -35,6 +35,7 @@ var _ = Describe("events", func() {
 		returnedChannel = new(chan types.Event)
 		returnedErr     = new(error)
 		listenDuration  time.Duration
+		returnedAt      time.Time
 		// listened is closed once ListenEvents has returned.
 		listened chan struct{}
 	)
@@ -57,7 +58,8 @@ var _ = Describe("events", func() {
 	JustBeforeEach(func() {
 		start := time.Now()
 		*returnedChannel, *returnedErr = freeboxClient.ListenEvents(ctx, *events)
-		listenDuration = time.Since(start)
+		returnedAt = time.Now()
+		listenDuration = returnedAt.Sub(start)
 		close(listened)
 	})
 	Context("default", func() {
@@ -311,6 +313,64 @@ var _ = Describe("events", func() {
 
 			var err error
 			Eventually(serverReadErr, withheldReplyTimeout).Should(Receive(&err))
+			var netErr net.Error
+			Expect(errors.As(err, &netErr) && netErr.Timeout()).To(BeFalse(), "the server should see the client close the connection, not its read deadline: %v", err)
+			Expect(err).To(HaveOccurred())
+		})
+	})
+	Context("when the context is canceled while the registration write is blocked", func() {
+		const releaseTimeout = 5 * time.Second
+		var (
+			serverReadErr chan error
+			canceledAt    chan time.Time
+		)
+		BeforeEach(func() {
+			// A register action far larger than the socket buffers blocks the
+			// client's write as long as the server does not read it.
+			*events = make([]types.EventDescription, 1<<20)
+			for i := range *events {
+				(*events)[i] = types.EventDescription{Source: "foo", Name: "bar"}
+			}
+			serverReadErr, canceledAt = make(chan error, 1), make(chan time.Time, 1)
+			readErr, canceled, cancel, registered := serverReadErr, canceledAt, cancelContext, listened
+			server.AppendHandlers(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				Expect(err).To(BeNil())
+				defer ws.Close()
+
+				// The first frame header proves the client is writing the
+				// register action; stop reading and cancel mid-write.
+				_, _, err = ws.NextReader()
+				Expect(err).To(BeNil())
+				canceled <- time.Now()
+				cancel()
+
+				// Read nothing more until ListenEvents returned; past the
+				// timeout, reading below unblocks the client and fails the spec.
+				select {
+				case <-registered:
+				case <-time.After(releaseTimeout):
+				}
+
+				Expect(ws.SetReadDeadline(time.Now().Add(releaseTimeout))).To(Succeed())
+				for {
+					if _, _, err = ws.ReadMessage(); err != nil {
+						readErr <- err
+
+						return
+					}
+				}
+			})
+		})
+		It("should return the context error promptly and close the connection", func() {
+			Expect(*returnedErr).To(MatchError(context.Canceled))
+			Expect(*returnedChannel).To(BeNil())
+			var cancellation time.Time
+			Expect(canceledAt).To(Receive(&cancellation))
+			Expect(returnedAt.Sub(cancellation)).To(BeNumerically("<", releaseTimeout/2))
+
+			var err error
+			Eventually(serverReadErr, 2*releaseTimeout).Should(Receive(&err))
 			var netErr net.Error
 			Expect(errors.As(err, &netErr) && netErr.Timeout()).To(BeFalse(), "the server should see the client close the connection, not its read deadline: %v", err)
 			Expect(err).To(HaveOccurred())

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/nikolalohinski/free-go/types"
@@ -45,28 +44,30 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 		registerActionPayload.Events[i] = fmt.Sprintf("%s_%s", event.Source, event.Name)
 	}
 
-	// The registration write and read do not watch ctx, so an expired deadline
-	// is what unblocks them once ctx is done.
+	// The registration write and read do not watch ctx, and gorilla resets the
+	// connection deadlines on every frame, so closing the connection is what
+	// interrupts them once ctx is done.
 	interrupted := make(chan struct{})
 	stopInterrupting := context.AfterFunc(ctx, func() {
-		_ = ws.NetConn().SetDeadline(time.Now())
+		_ = ws.NetConn().Close()
 		close(interrupted)
 	})
 	err = register(ws, registerActionPayload)
 
 	if !stopInterrupting() {
+		// The cancellation won: the callback closes the connection, even when
+		// the registration got through first, so wait for it and give up.
 		<-interrupted
 
 		if err != nil {
-			ws.Close()
-
 			return nil, fmt.Errorf("stopped registering to the %q websocket notifications: %w: %w", registerActionPayload.Events, ctx.Err(), err)
 		}
 
-		// Registered before the deadline hit: lift it, so the listener below
-		// sees the canceled ctx and closes the websocket gracefully.
-		_ = ws.NetConn().SetDeadline(time.Time{})
+		return nil, fmt.Errorf("stopped registering to the %q websocket notifications: %w", registerActionPayload.Events, ctx.Err())
 	}
+
+	// The registration won: the callback will never run, so the listener below
+	// owns the connection and closes it gracefully once ctx is done.
 
 	if err != nil {
 		ws.Close()
