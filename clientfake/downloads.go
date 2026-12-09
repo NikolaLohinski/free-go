@@ -54,40 +54,31 @@ func cloneReflectMap(val reflect.Value) reflect.Value {
 	return out
 }
 
-func resolveSettableField(root reflect.Value, index []int) (reflect.Value, bool) {
-	cur := root
+func cloneStructFields(dst, src reflect.Value) {
+	srcType := src.Type()
 
-	for _, step := range index[:len(index)-1] {
-		cur = cur.Field(step)
-		if cur.Kind() == reflect.Pointer {
-			return reflect.Value{}, false
-		}
-	}
+	for idx := range src.NumField() {
+		srcField := src.Field(idx)
+		dstField := dst.Field(idx)
 
-	leaf := cur.Field(index[len(index)-1])
-	if !leaf.CanSet() {
-		return reflect.Value{}, false
-	}
+		if dstField.CanSet() {
+			dstField.Set(cloneReflectValue(srcField))
 
-	return leaf, true
-}
-
-func cloneReflectStruct(val reflect.Value) reflect.Value {
-	out := reflect.New(val.Type()).Elem()
-	out.Set(val)
-
-	for _, field := range reflect.VisibleFields(val.Type()) {
-		if field.Anonymous && field.Type.Kind() == reflect.Struct {
 			continue
 		}
 
-		dstField, ok := resolveSettableField(out, field.Index)
-		if ok {
-			dstField.Set(cloneReflectValue(val.FieldByIndex(field.Index)))
+		if srcType.Field(idx).Anonymous && srcField.Kind() == reflect.Struct {
+			cloneStructFields(dstField, srcField)
 		}
 	}
+}
 
-	return out
+func cloneReflectStruct(val reflect.Value) reflect.Value {
+	dst := reflect.New(val.Type()).Elem()
+	dst.Set(val)
+	cloneStructFields(dst, val)
+
+	return dst
 }
 
 func cloneReflectArray(val reflect.Value) reflect.Value {

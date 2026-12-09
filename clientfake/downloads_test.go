@@ -181,6 +181,39 @@ var _ = Describe("Downloads", func() {
 		fetchedEmbeddedCfg, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fetchedEmbeddedCfg.BlockList.Sources.(promotedSources).Items).To(Equal([]string{"https://example.com/promoted.txt"}))
+
+		// Verify shadowed exported fields on embedded structs are also deep-cloned.
+		type BaseSources struct {
+			URLs []string `json:"default_urls"`
+		}
+
+		type ShadowedSources struct {
+			BaseSources
+			URLs []string `json:"urls"`
+		}
+
+		shadowedInput := ShadowedSources{
+			BaseSources: BaseSources{
+				URLs: []string{"https://example.com/default.txt"},
+			},
+			URLs: []string{"https://example.com/override.txt"},
+		}
+		updatedShadowed, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			BlockList: types.DlBlockListConfig{Sources: shadowedInput},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		shadowedInput.BaseSources.URLs[0] = "https://mutated-input-base.example.com"
+		shadowedInput.URLs[0] = "https://mutated-input-outer.example.com"
+		returnedShadowed := updatedShadowed.BlockList.Sources.(ShadowedSources)
+		returnedShadowed.BaseSources.URLs[0] = "https://mutated-return-base.example.com"
+		returnedShadowed.URLs[0] = "https://mutated-return-outer.example.com"
+
+		fetchedShadowedCfg, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		fetchedShadowed := fetchedShadowedCfg.BlockList.Sources.(ShadowedSources)
+		Expect(fetchedShadowed.BaseSources.URLs).To(Equal([]string{"https://example.com/default.txt"}))
+		Expect(fetchedShadowed.URLs).To(Equal([]string{"https://example.com/override.txt"}))
 	})
 
 	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {
