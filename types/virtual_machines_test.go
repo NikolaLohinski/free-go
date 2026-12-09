@@ -105,10 +105,41 @@ var _ = Describe("virtual machines", func() {
 				Expect(*returnedErr).ToNot(BeNil())
 			})
 		})
+		Context("when sata_ports is null", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": null
+				}`)
+			})
+			It("should leave sata_ports nil without error", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).To(BeNil())
+			})
+		})
 		Context("when sata_ports is a list of non-strings", func() {
 			BeforeEach(func() {
 				payload = []byte(`{
 					"sata_ports": [1, 2]
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when sata_ports is a list containing null", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"sata_ports": [null]
+				}`)
+			})
+			It("should return an error", func() {
+				Expect(*returnedErr).ToNot(BeNil())
+			})
+		})
+		Context("when usb_ports is a list containing null", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_ports": ["usb-0", null]
 				}`)
 			})
 			It("should return an error", func() {
