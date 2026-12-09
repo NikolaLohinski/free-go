@@ -171,7 +171,7 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 	return writer, closeWriter, identifier
 }
 
-// deleteUploadLeftovers deletes every upload task named filename and the
+// deleteUploadLeftovers deletes every upload task for directory/filename and the
 // uploaded file directory/filename, if they still exist. filename is always
 // a unique free-go-e2e- name, so nothing else can match.
 func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, directory, filename string) {
@@ -180,8 +180,11 @@ func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, director
 	tasks, err := fbClient.ListUploadTasks(ctx)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
+	// Compared the same way FileUploadStart matches its own task.
+	dirname := string(types.Base64Path(directory))
+
 	for _, task := range tasks {
-		if task.UploadName != filename {
+		if task.UploadName != filename || task.Dirname != dirname {
 			continue
 		}
 

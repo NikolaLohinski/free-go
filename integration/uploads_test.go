@@ -102,6 +102,12 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 				}
 			}
 
+			// The sweep must have something to remove, or a no-op would pass.
+			gomega.Expect(tasks).To(gomega.ContainElement(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"ID":     gomega.Equal(identifier),
+				"Status": gomega.Equal(types.UploadTaskStatusDone),
+			})))
+
 			gomega.Expect(fbClient.CleanUploadTasks(ctx)).To(gomega.Succeed())
 
 			_, err = fbClient.GetUploadTask(ctx, identifier)
