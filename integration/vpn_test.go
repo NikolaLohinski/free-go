@@ -29,25 +29,8 @@ var _ = ginkgo.Describe("vpn scenarios", ginkgo.Label("mutating", "own-resources
 	})
 
 	ginkgo.Context("full lifecycle of a VPN user", func() {
-		ginkgo.It("should create, read, update, list, download the client config of and delete a user", func(ctx ginkgo.SpecContext) {
-			login := uniqueTestName("vpn")
-			reservation := unusedVPNReservation(ctx, fbClient)
-
-			created, err := fbClient.CreateVPNUser(ctx, types.VPNUserPayload{
-				Login:    login,
-				Password: randomHex(8),
-			})
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-				err := fbClient.DeleteVPNUser(cleanupCtx, login)
-				if errors.Is(err, client.ErrVPNUserNotFound) {
-					return
-				}
-				gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
-			})
-
-			gomega.Expect(created.Login).To(gomega.Equal(login))
+		ginkgo.It("should create, read, list, download the client config of and delete a user", func(ctx ginkgo.SpecContext) {
+			login := createVPNUser(ctx, fbClient)
 
 			user, err := fbClient.GetVPNUser(ctx, login)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -56,10 +39,38 @@ var _ = ginkgo.Describe("vpn scenarios", ginkgo.Label("mutating", "own-resources
 				"PasswordSet": gomega.BeTrue(),
 			}))
 
+			users, err := fbClient.ListVPNUsers(ctx)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(users).To(gomega.ContainElement(gomega.HaveField("Login", login)))
+
+			clientConfig, err := fbClient.GetVPNUserClientConfig(ctx, login)
+			// Neither the raw error (which may carry the response body) nor
+			// the profile (which embeds credentials) is ever printed.
+			gomega.Expect(err == nil).To(gomega.BeTrue(), safeErrorDescription(err))
+			gomega.Expect(strings.Contains(clientConfig, "remote ")).To(gomega.BeTrue(), "the VPN client config has no remote directive")
+
+			gomega.Expect(fbClient.DeleteVPNUser(ctx, login)).To(gomega.Succeed())
+
+			_, err = fbClient.GetVPNUser(ctx, login)
+			gomega.Expect(err).To(gomega.MatchError(client.ErrVPNUserNotFound))
+		})
+
+		// The password is write-only and the IP reservation is the only other
+		// writable field, so an update is only observable by reserving an
+		// address of the live VPN client pool. That only runs on a Freebox
+		// dedicated to these tests.
+		ginkgo.It("should update the password and IP reservation of a user", func(ctx ginkgo.SpecContext) {
+			if !envOptIn(isolatedDeviceEnv) {
+				ginkgo.Skip(fmt.Sprintf("observing a VPN user update requires reserving an address of the live VPN client pool: set %q to \"true\" only on a Freebox dedicated to these tests", isolatedDeviceEnv))
+			}
+
+			reservation := unusedVPNReservation(ctx, fbClient)
+			login := createVPNUser(ctx, fbClient)
+
+			user, err := fbClient.GetVPNUser(ctx, login)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(user.IPReservation).ToNot(gomega.Equal(reservation))
 
-			// The password is write-only, so the update also sets an IP
-			// reservation: re-reading it proves the update was applied.
 			updated, err := fbClient.UpdateVPNUser(ctx, login, types.VPNUserPayload{
 				Login:         login,
 				Password:      randomHex(8),
@@ -75,24 +86,46 @@ var _ = ginkgo.Describe("vpn scenarios", ginkgo.Label("mutating", "own-resources
 				"PasswordSet":   gomega.BeTrue(),
 				"IPReservation": gomega.Equal(reservation),
 			}))
-
-			users, err := fbClient.ListVPNUsers(ctx)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(users).To(gomega.ContainElement(gomega.HaveField("Login", login)))
-
-			clientConfig, err := fbClient.GetVPNUserClientConfig(ctx, login)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			// The profile embeds credentials: never hand it to a matcher
-			// that would print it on failure.
-			gomega.Expect(strings.Contains(clientConfig, "remote ")).To(gomega.BeTrue(), "the VPN client config has no remote directive")
-
-			gomega.Expect(fbClient.DeleteVPNUser(ctx, login)).To(gomega.Succeed())
-
-			_, err = fbClient.GetVPNUser(ctx, login)
-			gomega.Expect(err).To(gomega.MatchError(client.ErrVPNUserNotFound))
 		})
 	})
 })
+
+// createVPNUser creates a uniquely named VPN user and deletes it once the
+// spec is over, unless the spec already did.
+func createVPNUser(ctx context.Context, fbClient client.Client) string {
+	ginkgo.GinkgoHelper()
+
+	login := uniqueTestName("vpn")
+
+	created, err := fbClient.CreateVPNUser(ctx, types.VPNUserPayload{
+		Login:    login,
+		Password: randomHex(8),
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		err := fbClient.DeleteVPNUser(cleanupCtx, login)
+		if errors.Is(err, client.ErrVPNUserNotFound) {
+			return
+		}
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
+	})
+
+	gomega.Expect(created.Login).To(gomega.Equal(login))
+
+	return login
+}
+
+// safeErrorDescription describes err without its text, which may include a
+// raw response body: only the typed API error code is kept.
+func safeErrorDescription(err error) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("the Freebox API returned error code %q", apiErr.Code)
+	}
+
+	return "the request failed with a non-API error (details withheld)"
+}
 
 // unusedVPNReservation returns an address of the OpenVPN routed client pool
 // that no VPN user has reserved, starting from the end of the pool. The spec
