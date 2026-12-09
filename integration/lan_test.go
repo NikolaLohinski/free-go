@@ -5,29 +5,29 @@ package integration_test
 import (
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	. "github.com/onsi/gomega/gstruct"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/gstruct"
 )
 
-var _ = Describe("lan scenarios", func() {
+var _ = ginkgo.Describe("lan scenarios", func() {
 	var fbClient client.Client
 
-	BeforeEach(func(ctx SpecContext) {
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
 		fbClient, _ = newAuthenticatedClient(ctx)
 	})
 
-	Context("getting LAN configuration", func() {
-		It("should return valid LAN config", func(ctx SpecContext) {
+	ginkgo.Context("getting LAN configuration", func() {
+		ginkgo.It("should return valid LAN config", func(ctx ginkgo.SpecContext) {
 			cfg, err := fbClient.GetLanConfig(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(cfg).To(MatchFields(IgnoreExtras, Fields{
-				"Name": Not(BeEmpty()),
-				"Mode": Or(Equal(types.LanModeRouter), Equal(types.LanModeBridge)),
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(cfg).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"Name": gomega.Not(gomega.BeEmpty()),
+				"Mode": gomega.Or(gomega.Equal(types.LanModeRouter), gomega.Equal(types.LanModeBridge)),
 			}))
 
 			if cfg.Mode == types.LanModeRouter {
-				Expect(cfg.IP).ToNot(BeEmpty())
+				gomega.Expect(cfg.IP).ToNot(gomega.BeEmpty())
 			}
 		})
 	})

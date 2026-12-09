@@ -5,34 +5,59 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 )
 
-var _ = Describe("events websocket scenarios", func() {
+var _ = ginkgo.Describe("events websocket scenarios", func() {
 	var fbClient client.Client
 
-	BeforeEach(func(ctx SpecContext) {
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
 		fbClient, _ = newAuthenticatedClient(ctx)
 	})
 
-	Context("subscribing to event notifications", func() {
-		It("should subscribe and close the channel cleanly when canceled", func(ctx SpecContext) {
-			listenCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			DeferCleanup(cancel)
+	ginkgo.Context("subscribing to event notifications", func() {
+		ginkgo.It("should subscribe and close the channel cleanly when canceled", func(ctx ginkgo.SpecContext) {
+			const (
+				listenTimeout     = 10 * time.Second
+				openCheckDuration = 100 * time.Millisecond
+				closeTimeout      = 5 * time.Second
+			)
 
-			eventStream, err := fbClient.ListenEvents(listenCtx, []types.EventDescription{
-				{
-					Source: types.EventSourceLANHost,
-					Name:   types.EventHostL3AddrReachable,
-				},
-			})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(eventStream).ToNot(BeNil())
+			listenCtx, cancel := context.WithTimeout(ctx, listenTimeout)
+			ginkgo.DeferCleanup(cancel)
+
+			type listenResult struct {
+				stream chan types.Event
+				err    error
+			}
+
+			resultCh := make(chan listenResult, 1)
+
+			go func() {
+				stream, err := fbClient.ListenEvents(listenCtx, []types.EventDescription{
+					{
+						Source: types.EventSourceLANHost,
+						Name:   types.EventHostL3AddrReachable,
+					},
+				})
+				resultCh <- listenResult{stream: stream, err: err}
+			}()
+
+			var res listenResult
+			select {
+			case res = <-resultCh:
+			case <-listenCtx.Done():
+				ginkgo.Fail(fmt.Sprintf("ListenEvents did not return before context timeout: %v", listenCtx.Err()))
+			}
+
+			gomega.Expect(res.err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(res.stream).ToNot(gomega.BeNil())
 
 			closed := make(chan struct{})
 			var unexpectedErr error
@@ -40,7 +65,7 @@ var _ = Describe("events websocket scenarios", func() {
 			go func() {
 				defer close(closed)
 
-				for event := range eventStream {
+				for event := range res.stream {
 					if event.Error != nil &&
 						!errors.Is(event.Error, context.Canceled) &&
 						!errors.Is(event.Error, context.DeadlineExceeded) {
@@ -49,10 +74,12 @@ var _ = Describe("events websocket scenarios", func() {
 				}
 			}()
 
+			gomega.Consistently(closed, openCheckDuration).ShouldNot(gomega.BeClosed())
+
 			cancel()
 
-			Eventually(closed, 5*time.Second).Should(BeClosed())
-			Expect(unexpectedErr).ToNot(HaveOccurred())
+			gomega.Eventually(closed, closeTimeout).Should(gomega.BeClosed())
+			gomega.Expect(unexpectedErr).ToNot(gomega.HaveOccurred())
 		})
 	})
 })

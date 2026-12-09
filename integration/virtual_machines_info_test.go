@@ -7,54 +7,53 @@ import (
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	. "github.com/onsi/gomega/gstruct"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/gstruct"
 )
 
-var _ = Describe("virtual machines read-only scenarios", func() {
+var _ = ginkgo.Describe("virtual machines read-only scenarios", func() {
 	var fbClient client.Client
 
-	BeforeEach(func(ctx SpecContext) {
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.VM, "vm")
 	})
 
-	Context("getting virtual machine host capabilities", func() {
-		It("should return valid VM info", func(ctx SpecContext) {
+	ginkgo.Context("getting virtual machine host capabilities", func() {
+		ginkgo.It("should return valid VM info", func(ctx ginkgo.SpecContext) {
 			info, err := fbClient.GetVirtualMachineInfo(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(info).To(MatchFields(IgnoreExtras, Fields{
-				"TotalCPUs":   BeNumerically(">", 0),
-				"TotalMemory": BeNumerically(">", 0),
-				"UsedCPUs":    BeNumerically(">=", 0),
-				"UsedMemory":  BeNumerically(">=", 0),
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(info).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"TotalCPUs":   gomega.BeNumerically(">", 0),
+				"TotalMemory": gomega.BeNumerically(">", 0),
+				"UsedCPUs":    gomega.BeNumerically(">=", 0),
+				"UsedMemory":  gomega.BeNumerically(">=", 0),
 			}))
 		})
 	})
 
-	Context("getting available VM distributions", func() {
-		It("should return a list of distributions", func(ctx SpecContext) {
+	ginkgo.Context("getting available VM distributions", func() {
+		ginkgo.It("should return a list of distributions", func(ctx ginkgo.SpecContext) {
 			distros, err := fbClient.GetVirtualMachineDistributions(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(distros).ToNot(BeEmpty())
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			gomega.Expect(distros).ToNot(gomega.BeEmpty())
 
 			for _, distro := range distros {
-				Expect(distro).To(MatchFields(IgnoreExtras, Fields{
-					"Name": Not(BeEmpty()),
-					"OS":   Not(BeEmpty()),
-					"URL":  Not(BeEmpty()),
+				gomega.Expect(distro).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+					"Name": gomega.Not(gomega.BeEmpty()),
+					"OS":   gomega.Not(gomega.BeEmpty()),
+					"URL":  gomega.Not(gomega.BeEmpty()),
 				}))
 			}
 		})
 	})
 
-	Context("listing VMs and inspecting virtual disk info", func() {
-		It("should list VMs and inspect an existing VM disk when present", func(ctx SpecContext) {
+	ginkgo.Context("listing VMs and inspecting virtual disk info", func() {
+		ginkgo.It("should list VMs and inspect an existing VM disk when present", func(ctx ginkgo.SpecContext) {
 			vms, err := fbClient.ListVirtualMachines(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(vms).To(BeAssignableToTypeOf([]types.VirtualMachine{}))
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 			for _, vm := range vms {
 				if vm.DiskPath == "" {
@@ -62,21 +61,21 @@ var _ = Describe("virtual machines read-only scenarios", func() {
 				}
 
 				diskInfo, err := fbClient.GetVirtualDiskInfo(ctx, string(vm.DiskPath))
-				Expect(err).ToNot(HaveOccurred())
-				Expect(diskInfo).To(MatchFields(IgnoreExtras, Fields{
-					"Type":        Or(Equal(types.RawDisk), Equal(types.QCow2Disk)),
-					"VirtualSize": BeNumerically(">", 0),
-					"ActualSize":  BeNumerically(">=", 0),
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				gomega.Expect(diskInfo).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+					"Type":        gomega.Or(gomega.Equal(types.RawDisk), gomega.Equal(types.QCow2Disk)),
+					"VirtualSize": gomega.BeNumerically(">", 0),
+					"ActualSize":  gomega.BeNumerically(">=", 0),
 				}))
 
 				break
 			}
 		})
 
-		It("should return ErrPathNotFound for a non-existent virtual disk", func(ctx SpecContext) {
+		ginkgo.It("should return ErrPathNotFound for a non-existent virtual disk", func(ctx ginkgo.SpecContext) {
 			missingPath := fmt.Sprintf("%s/%s.qcow2", root, uniqueTestName("missing-disk"))
 			_, err := fbClient.GetVirtualDiskInfo(ctx, missingPath)
-			Expect(err).To(MatchError(client.ErrPathNotFound))
+			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
 		})
 	})
 })

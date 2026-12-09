@@ -5,35 +5,34 @@ package integration_test
 import (
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	. "github.com/onsi/gomega/gstruct"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/gstruct"
 )
 
-var _ = Describe("network control read-only scenarios", func() {
+var _ = ginkgo.Describe("network control read-only scenarios", func() {
 	var fbClient client.Client
 
-	BeforeEach(func(ctx SpecContext) {
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
 		var permissions types.Permissions
 		fbClient, permissions = newAuthenticatedClient(ctx)
 		requirePermission(permissions.Parental, "parental")
 	})
 
-	Context("listing and reading network control entries", func() {
-		It("should list network control entries and read one when present", func(ctx SpecContext) {
+	ginkgo.Context("listing and reading network control entries", func() {
+		ginkgo.It("should list network control entries and read one when present", func(ctx ginkgo.SpecContext) {
 			entries, err := fbClient.ListNetworkControl(ctx)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(entries).To(BeAssignableToTypeOf([]types.NetworkControlInfo{}))
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 			if len(entries) > 0 {
 				entry, err := fbClient.GetNetworkControl(ctx, entries[0].ProfileID)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(entry).To(MatchFields(IgnoreExtras, Fields{
-					"ProfileID": Equal(entries[0].ProfileID),
-					"CurrentMode": Or(
-						Equal(types.RuleModeAllowed),
-						Equal(types.RuleModeDenied),
-						Equal(types.RuleModeWebOnly),
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				gomega.Expect(entry).To(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+					"ProfileID": gomega.Equal(entries[0].ProfileID),
+					"CurrentMode": gomega.Or(
+						gomega.Equal(types.RuleModeAllowed),
+						gomega.Equal(types.RuleModeDenied),
+						gomega.Equal(types.RuleModeWebOnly),
 					),
 				}))
 			}
