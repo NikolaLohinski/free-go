@@ -51,7 +51,12 @@ var _ = ginkgo.Describe("virtual machines read-only scenarios", func() {
 	})
 
 	ginkgo.Context("listing VMs and inspecting virtual disk info", func() {
-		ginkgo.It("should list VMs and inspect an existing stopped VM disk when present", func(ctx ginkgo.SpecContext) {
+		ginkgo.It("should list virtual machines without error", func(ctx ginkgo.SpecContext) {
+			_, err := fbClient.ListVirtualMachines(ctx)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		})
+
+		ginkgo.It("should inspect an existing stopped VM disk", func(ctx ginkgo.SpecContext) {
 			vms, err := fbClient.ListVirtualMachines(ctx)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
@@ -69,8 +74,10 @@ var _ = ginkgo.Describe("virtual machines read-only scenarios", func() {
 					"ActualSize":  gomega.BeNumerically(">=", 0),
 				}))
 
-				break
+				return
 			}
+
+			ginkgo.Skip("no stopped virtual machine with a disk path found")
 		})
 
 		ginkgo.It("should return ErrPathNotFound for a non-existent virtual disk", func(ctx ginkgo.SpecContext) {

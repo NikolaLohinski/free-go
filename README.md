@@ -326,7 +326,7 @@ mage go:cover
 To run the real-Freebox integration tests (`//go:build integration`), define the required environment variables:
 
 * `FREEBOX_ENDPOINT`: IP address or DNS name of your Freebox (e.g. `mafreebox.freebox.fr`).
-* `FREEBOX_VERSION`: API version to target (e.g. `v10` or `latest`).
+* `FREEBOX_VERSION`: API version to target (e.g. `v10`).
 * `FREEBOX_APP_ID`: Application ID registered with the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)).
 * `FREEBOX_TOKEN`: Private app token for authenticating to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)).
 * `FREEBOX_ROOT` *(optional)*: Root disk name used for filesystem and VM disk tests (defaults to `Freebox`).
