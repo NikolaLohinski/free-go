@@ -233,19 +233,25 @@ func uploadFile(ctx context.Context, fbClient client.Client, directory, filename
 // started since is still running. Ginkgo runs cleanups in reverse order, so
 // call it before authenticating or opening anything: the logout, websocket,
 // event listener and scratch directory teardowns then all run before the check.
-// Creating and logging in a client starts no goroutine of its own.
+// Creating and logging in a client starts no goroutine of its own. The
+// filters match the events spec: http.DefaultClient keeps idle keep-alive
+// connections open, each served by HTTP/1.1 read and write loops or an
+// HTTP/2 read loop. The Ginkgo parallel client is ignored in BeforeSuite.
 func expectNoLeakedGoroutines() {
 	ginkgo.GinkgoHelper()
 
 	snapshot := gleak.Goroutines()
 
-	ginkgo.DeferCleanup(func() {
-		gomega.Eventually(gleak.Goroutines).WithTimeout(10 * time.Second).ShouldNot(gleak.HaveLeaked(
-			snapshot,
-			// http.DefaultClient keeps idle keep-alive connections open, each
-			// served by a read and a write loop started by dialConn.
-			gleak.IgnoringCreator("net/http.(*Transport).dialConn"),
-		))
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		gomega.Eventually(gleak.Goroutines).
+			WithContext(cleanupCtx).
+			WithTimeout(10 * time.Second).
+			ShouldNot(gleak.HaveLeaked(
+				snapshot,
+				gleak.IgnoringInBacktrace("net/http.(*persistConn).readLoop"),
+				gleak.IgnoringInBacktrace("net/http.(*persistConn).writeLoop"),
+				gleak.IgnoringInBacktrace("net/http.(*http2ClientConn).readLoop"),
+			))
 	})
 }
 
