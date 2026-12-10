@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/nikolalohinski/free-go/clientfake"
 	"github.com/nikolalohinski/free-go/types"
@@ -96,16 +97,24 @@ var _ = Describe("Events", func() {
 
 		done := make(chan struct{})
 
-		DeferCleanup(func() {
+		DeferCleanup(func(cleanupCtx SpecContext) {
 			cancel()
+
+			drainCtx, cancelDrain := context.WithTimeout(cleanupCtx, time.Second)
+			defer cancelDrain()
 
 			for {
 				select {
 				case <-done:
 					return
+				case <-drainCtx.Done():
+					return
 				case _, ok := <-ch:
 					if !ok {
-						<-done
+						select {
+						case <-done:
+						case <-drainCtx.Done():
+						}
 
 						return
 					}

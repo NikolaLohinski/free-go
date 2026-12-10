@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -19,7 +20,7 @@ func TestClientFake(t *testing.T) {
 
 var _ = BeforeEach(func() {
 	DeferCleanup(func(ctx SpecContext, existing []gleak.Goroutine) {
-		Eventually(gleak.Goroutines).WithContext(ctx).ShouldNot(gleak.HaveLeaked(existing))
+		Eventually(gleak.Goroutines).WithContext(ctx).WithTimeout(time.Second).ShouldNot(gleak.HaveLeaked(existing))
 	}, gleak.Goroutines())
 })
 
@@ -37,5 +38,5 @@ func expectEventChannelClosed(ctx context.Context, ch <-chan types.Event) {
 		default:
 			return errors.New("event channel is still open")
 		}
-	}).WithContext(ctx).Should(Succeed())
+	}).WithContext(ctx).WithTimeout(time.Second).Should(Succeed())
 }
