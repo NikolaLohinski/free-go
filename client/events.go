@@ -44,23 +44,35 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 		registerActionPayload.Events[i] = fmt.Sprintf("%s_%s", event.Source, event.Name)
 	}
 
-	if err := ws.WriteJSON(registerActionPayload); err != nil {
-		ws.Close()
+	// The registration write and read do not watch ctx, and gorilla resets the
+	// connection deadlines on every frame, so closing the connection is what
+	// interrupts them once ctx is done.
+	interrupted := make(chan struct{})
+	stopInterrupting := context.AfterFunc(ctx, func() {
+		_ = ws.NetConn().Close()
+		close(interrupted)
+	})
+	err = register(ws, registerActionPayload)
 
-		return nil, fmt.Errorf("failed to register action: %w", err)
+	if !stopInterrupting() {
+		// The cancellation won: the callback closes the connection, even when
+		// the registration got through first, so wait for it and give up.
+		<-interrupted
+
+		if err != nil {
+			return nil, fmt.Errorf("stopped registering to the %q websocket notifications: %w: %w", registerActionPayload.Events, ctx.Err(), err)
+		}
+
+		return nil, fmt.Errorf("stopped registering to the %q websocket notifications: %w", registerActionPayload.Events, ctx.Err())
 	}
 
-	var response registerResponse
-	if err := ws.ReadJSON(&response); err != nil {
+	// The registration won: the callback will never run, so the listener below
+	// owns the connection and closes it gracefully once ctx is done.
+
+	if err != nil {
 		ws.Close()
 
-		return nil, fmt.Errorf("failed to read register response from websocket: %w", err)
-	}
-
-	if !response.Success {
-		ws.Close()
-
-		return nil, fmt.Errorf("registering to websocket notifications failed with error %s: %s", response.ErrorCode, response.Message)
+		return nil, err
 	}
 
 	channel := make(chan types.Event, 10)
@@ -68,6 +80,10 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 	go func() {
 		var finalErr error
 
+		// This goroutine only returns once the caller drains the stream: each
+		// send below blocks while the channel buffer is full, so a consumer
+		// that stops draining keeps the listener and its socket open, and
+		// misses the notifications that follow, until it drains to the end.
 		defer func() {
 			if finalErr != nil {
 				channel <- types.Event{
@@ -104,6 +120,8 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 
 				return
 			}
+			// Blocks while the stream buffer is full: the caller must keep
+			// draining it, or the listener stops reading the socket below.
 			channel <- types.Event{
 				Notification: *eventPayload,
 			}
@@ -111,6 +129,23 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 	}()
 
 	return channel, nil
+}
+
+func register(ws *websocket.Conn, payload registerAction) error {
+	if err := ws.WriteJSON(payload); err != nil {
+		return fmt.Errorf("failed to register action: %w", err)
+	}
+
+	var response registerResponse
+	if err := ws.ReadJSON(&response); err != nil {
+		return fmt.Errorf("failed to read register response from websocket: %w", err)
+	}
+
+	if !response.Success {
+		return fmt.Errorf("registering to websocket notifications failed with error code %q: %q", response.ErrorCode, response.Message)
+	}
+
+	return nil
 }
 
 func waitEventNotification(ctx context.Context, ws *websocket.Conn, action types.WebSocketAction) (*types.WebSocketNotification, error) {
