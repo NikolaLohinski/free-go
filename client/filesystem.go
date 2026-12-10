@@ -67,7 +67,9 @@ func (c *client) RemoveFiles(ctx context.Context, paths []string) (task types.Fi
 type fileListPage struct {
 	// Entries are decoded through pointers so a null entry is told apart from an empty object.
 	Entries []*types.FileInfo `json:"entries"`
-	// Cursor is the opaque value to request the next page with; it is absent on the last page.
+	// Cursor is the opaque value to request the next page with. The last page
+	// carries none: the field is then absent, empty or JSON null, and all three
+	// decode to the empty string below.
 	Cursor string `json:"cursor"`
 }
 
@@ -97,6 +99,7 @@ func (c *client) ListFiles(ctx context.Context, path string) iter.Seq2[types.Fil
 				}
 			}
 
+			// An absent, empty or null cursor all mean the listing is complete.
 			if page.Cursor == "" {
 				return
 			}
@@ -127,7 +130,7 @@ func (c *client) listFilesPage(ctx context.Context, path, cursor string) (page f
 			return page, ErrPathNotFound
 		}
 
-		return page, fmt.Errorf("failed to GET %s endpoint: %w", endpoint, err)
+		return page, fmt.Errorf("failed to GET %q endpoint: %w", endpoint, err)
 	}
 
 	if err = c.fromGenericResponse(response, &page); err != nil {

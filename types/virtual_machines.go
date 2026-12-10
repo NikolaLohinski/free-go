@@ -65,7 +65,7 @@ func unmarshalPortsField(field string, data json.RawMessage) ([]string, error) {
 
 		for index, element := range rawList {
 			if element == nil {
-				return nil, fmt.Errorf("received unexpected null element in %s", field)
+				return nil, fmt.Errorf("received unexpected null element in %q", field)
 			}
 
 			list[index] = *element
@@ -80,11 +80,11 @@ func unmarshalPortsField(field string, data json.RawMessage) ([]string, error) {
 			return []string{}, nil
 		}
 
-		return nil, fmt.Errorf("received unexpected non-empty object for %s: %q", field, string(data))
+		return nil, fmt.Errorf("received unexpected non-empty object for %q: %q", field, string(data))
 	}
 
 	return nil, fmt.Errorf(
-		"received unexpected value for %s: neither list of strings nor empty object: %q",
+		"received unexpected value for %q: neither list of strings nor empty object: %q",
 		field,
 		string(data),
 	)

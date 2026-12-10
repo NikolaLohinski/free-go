@@ -136,7 +136,7 @@ func register(ws *websocket.Conn, payload registerAction) error {
 	}
 
 	if !response.Success {
-		return fmt.Errorf("registering to websocket notifications failed with error %s: %s", response.ErrorCode, response.Message)
+		return fmt.Errorf("registering to websocket notifications failed with error code %q: %q", response.ErrorCode, response.Message)
 	}
 
 	return nil

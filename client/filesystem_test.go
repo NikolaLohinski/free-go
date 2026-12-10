@@ -393,6 +393,16 @@ var _ = Describe("filesystem", func() {
 				Expect(pageRequests()).To(Equal(1))
 			})
 		})
+		Context("when the last page carries an explicit null cursor", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondResult(`{"entries": [{"type": "file", "name": "a"}], "cursor": null}`))
+			})
+			It("should treat it as the end of the listing", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
 		Context("when the directory is empty", func() {
 			BeforeEach(func() {
 				server.AppendHandlers(respondPage("", ""))

@@ -250,7 +250,7 @@ func skipUnlessNetsharePasswordIsUnset(service string) {
 	ginkgo.GinkgoHelper()
 
 	if !envOptIn(netshareNoSavedPasswordEnv) {
-		ginkgo.Skip(fmt.Sprintf("a %s write always sends login_password and the saved one cannot be read back: set %q to \"true\" only if no %s password is saved", service, netshareNoSavedPasswordEnv, service))
+		ginkgo.Skip(fmt.Sprintf("a %q write always sends login_password and the saved one cannot be read back: set %q to \"true\" only if no %q password is saved", service, netshareNoSavedPasswordEnv, service))
 	}
 }
 
