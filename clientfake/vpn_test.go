@@ -13,7 +13,7 @@ import (
 var _ = Describe("VPN", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 

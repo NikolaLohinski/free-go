@@ -66,6 +66,28 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 		Expect(hookCalled).To(Equal([]string{"APIVersion", "GetSystemInfo", "Login", "GetFileInfo"}))
 	})
 
+	It("evaluates WithClock outside the state mutex so a re-entrant clock read cannot deadlock", func(ctx SpecContext) {
+		fixed := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		var fake *clientfake.Fake
+		fake = clientfake.New(clientfake.WithClock(func() time.Time {
+			if fake != nil {
+				_, _ = fake.APIVersion(ctx)
+			}
+
+			return fixed
+		}))
+
+		dirPath, err := fake.CreateDirectory(ctx, "/Freebox", "clock-check")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dirPath).To(Equal("/Freebox/clock-check"))
+
+		fake.SeedFile("/Freebox/clock-check/note.txt", []byte("ok"), "text/plain")
+		info, err := fake.GetFileInfo(ctx, "/Freebox/clock-check/note.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Modification).To(Equal(uint64(fixed.Unix())))
+	})
+
 	It("enforces app ID and private token during Authorize, Login, and Logout", func(ctx SpecContext) {
 		fake := clientfake.New()
 

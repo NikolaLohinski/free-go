@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/url"
 	goPath "path"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
@@ -20,138 +22,201 @@ const (
 	hashSpecPartCount           = 2
 )
 
-type downloadEntry struct {
-	task     types.DownloadTask
-	fileKeys []string
+type ownedFile struct {
+	key        string
+	generation uint64
 }
 
-func cloneReflectSlice(val reflect.Value) reflect.Value {
+type downloadEntry struct {
+	task       types.DownloadTask
+	ownedFiles []ownedFile
+}
+
+type visitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+func cloneReflectSlice(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	if val.IsNil() {
-		return reflect.Zero(val.Type())
+		return reflect.Zero(val.Type()), nil
+	}
+
+	if val.Len() > 0 {
+		key := visitKey{ptr: val.Pointer(), typ: val.Type()}
+		if _, seen := visiting[key]; seen {
+			return reflect.Value{}, fmt.Errorf("cyclic slice value of type %q", val.Type().String())
+		}
+
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
 	}
 
 	out := reflect.MakeSlice(val.Type(), val.Len(), val.Len())
 
 	for idx := range val.Len() {
-		out.Index(idx).Set(cloneReflectValue(val.Index(idx)))
+		clonedElem, err := cloneReflectValue(val.Index(idx), visiting)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+
+		out.Index(idx).Set(clonedElem)
 	}
 
-	return out
+	return out, nil
 }
 
-func cloneReflectMap(val reflect.Value) reflect.Value {
+func cloneReflectMap(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	if val.IsNil() {
-		return reflect.Zero(val.Type())
+		return reflect.Zero(val.Type()), nil
 	}
+
+	key := visitKey{ptr: val.Pointer(), typ: val.Type()}
+	if _, seen := visiting[key]; seen {
+		return reflect.Value{}, fmt.Errorf("cyclic map value of type %q", val.Type().String())
+	}
+
+	visiting[key] = struct{}{}
+	defer delete(visiting, key)
 
 	out := reflect.MakeMapWithSize(val.Type(), val.Len())
 
 	iter := val.MapRange()
 	for iter.Next() {
-		out.SetMapIndex(cloneReflectValue(iter.Key()), cloneReflectValue(iter.Value()))
+		clonedKey, err := cloneReflectValue(iter.Key(), visiting)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+
+		clonedVal, err := cloneReflectValue(iter.Value(), visiting)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+
+		out.SetMapIndex(clonedKey, clonedVal)
 	}
 
-	return out
+	return out, nil
 }
 
-func cloneStructFields(dst, src reflect.Value) {
-	srcType := src.Type()
-
-	for idx := range src.NumField() {
-		srcField := src.Field(idx)
+func cloneStructFields(dst reflect.Value, visiting map[visitKey]struct{}) error {
+	for idx := range dst.NumField() {
 		dstField := dst.Field(idx)
 
-		if dstField.CanSet() {
-			dstField.Set(cloneReflectValue(srcField))
+		// dst was freshly allocated via reflect.New, so every field (including
+		// unexported fields and unexported embedded pointers) is addressable.
+		rwField := reflect.NewAt(dstField.Type(), unsafe.Pointer(dstField.UnsafeAddr())).Elem()
 
-			continue
+		clonedField, err := cloneReflectValue(rwField, visiting)
+		if err != nil {
+			return err
 		}
 
-		if srcType.Field(idx).Anonymous && srcField.Kind() == reflect.Struct {
-			cloneStructFields(dstField, srcField)
-		}
+		rwField.Set(clonedField)
 	}
+
+	return nil
 }
 
-func cloneReflectStruct(val reflect.Value) reflect.Value {
+func cloneReflectStruct(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	dst := reflect.New(val.Type()).Elem()
 	dst.Set(val)
-	cloneStructFields(dst, val)
 
-	return dst
+	if err := cloneStructFields(dst, visiting); err != nil {
+		return reflect.Value{}, err
+	}
+
+	return dst, nil
 }
 
-func cloneReflectArray(val reflect.Value) reflect.Value {
+func cloneReflectArray(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	out := reflect.New(val.Type()).Elem()
 
 	for idx := range val.Len() {
-		out.Index(idx).Set(cloneReflectValue(val.Index(idx)))
+		clonedElem, err := cloneReflectValue(val.Index(idx), visiting)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+
+		out.Index(idx).Set(clonedElem)
 	}
 
-	return out
+	return out, nil
 }
 
-func cloneReflectPointer(val reflect.Value) reflect.Value {
+func cloneReflectPointer(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	if val.IsNil() {
-		return reflect.Zero(val.Type())
+		return reflect.Zero(val.Type()), nil
+	}
+
+	key := visitKey{ptr: val.Pointer(), typ: val.Type()}
+	if _, seen := visiting[key]; seen {
+		return reflect.Value{}, fmt.Errorf("cyclic pointer value of type %q", val.Type().String())
+	}
+
+	visiting[key] = struct{}{}
+	defer delete(visiting, key)
+
+	clonedElem, err := cloneReflectValue(val.Elem(), visiting)
+	if err != nil {
+		return reflect.Value{}, err
 	}
 
 	out := reflect.New(val.Type().Elem())
-	out.Elem().Set(cloneReflectValue(val.Elem()))
+	out.Elem().Set(clonedElem)
 
-	return out.Convert(val.Type())
+	return out.Convert(val.Type()), nil
 }
 
-func cloneReflectInterface(val reflect.Value) reflect.Value {
+func cloneReflectInterface(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	if val.IsNil() {
-		return reflect.Zero(val.Type())
+		return reflect.Zero(val.Type()), nil
 	}
 
-	return cloneReflectValue(val.Elem())
+	return cloneReflectValue(val.Elem(), visiting)
 }
 
-func cloneReflectValue(val reflect.Value) reflect.Value {
+func cloneReflectValue(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
 	if !val.IsValid() {
-		return val
+		return val, nil
 	}
 
 	//nolint:exhaustive // Only composite kinds can hold mutable references.
 	switch val.Kind() {
 	case reflect.Slice:
-		return cloneReflectSlice(val)
+		return cloneReflectSlice(val, visiting)
 	case reflect.Map:
-		return cloneReflectMap(val)
+		return cloneReflectMap(val, visiting)
 	case reflect.Pointer:
-		return cloneReflectPointer(val)
+		return cloneReflectPointer(val, visiting)
 	case reflect.Array:
-		return cloneReflectArray(val)
+		return cloneReflectArray(val, visiting)
 	case reflect.Interface:
-		return cloneReflectInterface(val)
+		return cloneReflectInterface(val, visiting)
 	case reflect.Struct:
-		return cloneReflectStruct(val)
+		return cloneReflectStruct(val, visiting)
 	default:
-		return val
+		return val, nil
 	}
 }
 
-func cloneBlockListSources(value any) any {
-	if value == nil {
-		return nil
-	}
-
-	return cloneReflectValue(reflect.ValueOf(value)).Interface()
-}
-
-func cloneDownloadConfig(cfg types.DownloadConfiguration) types.DownloadConfiguration {
+func cloneDownloadConfig(cfg types.DownloadConfiguration) (types.DownloadConfiguration, error) {
 	out := cfg
 	if cfg.Throttling.Schedule != nil {
 		out.Throttling.Schedule = make([]types.DlThrottlingMode, len(cfg.Throttling.Schedule))
 		copy(out.Throttling.Schedule, cfg.Throttling.Schedule)
 	}
 
-	out.BlockList.Sources = cloneBlockListSources(cfg.BlockList.Sources)
+	if cfg.BlockList.Sources != nil {
+		cloned, err := cloneReflectValue(reflect.ValueOf(cfg.BlockList.Sources), make(map[visitKey]struct{}))
+		if err != nil {
+			return types.DownloadConfiguration{}, fmt.Errorf("clone BlockList.Sources: %w", err)
+		}
 
-	return out
+		out.BlockList.Sources = cloned.Interface()
+	}
+
+	return out, nil
 }
 
 // GetDownloadConfiguration returns the current download configuration.
@@ -163,11 +228,12 @@ func (f *Fake) GetDownloadConfiguration(ctx context.Context) (types.DownloadConf
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
-	return cloneDownloadConfig(f.downloadConfig), nil
+	return cloneDownloadConfig(f.downloadConfig)
 }
 
 // UpdateDownloadConfiguration replaces the stored download configuration and
-// returns the updated value.
+// returns the updated value. Cyclic graphs in BlockList.Sources are rejected
+// with an error without modifying stored state.
 func (f *Fake) UpdateDownloadConfiguration(
 	ctx context.Context,
 	payload types.DownloadConfiguration,
@@ -176,12 +242,21 @@ func (f *Fake) UpdateDownloadConfiguration(
 		return types.DownloadConfiguration{}, err
 	}
 
+	stored, err := cloneDownloadConfig(payload)
+	if err != nil {
+		return types.DownloadConfiguration{}, err
+	}
+
+	returned, err := cloneDownloadConfig(stored)
+	if err != nil {
+		return types.DownloadConfiguration{}, err
+	}
+
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.downloadConfig = stored
+	f.mu.Unlock()
 
-	f.downloadConfig = cloneDownloadConfig(payload)
-
-	return cloneDownloadConfig(f.downloadConfig), nil
+	return returned, nil
 }
 
 // ListDownloadTasks returns all download tasks sorted by ID.
@@ -262,6 +337,8 @@ func (f *Fake) AddDownloadTask(ctx context.Context, request types.DownloadReques
 		return 0, err
 	}
 
+	now := f.now().UTC()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -270,7 +347,6 @@ func (f *Fake) AddDownloadTask(ctx context.Context, request types.DownloadReques
 		downloadDir = string(f.downloadConfig.DownloadDir)
 	}
 
-	now := f.now().UTC()
 	f.nextDownloadID++
 	taskID := f.nextDownloadID
 
@@ -301,7 +377,9 @@ func (f *Fake) recordFailedDownloadLocked(task types.DownloadTask) {
 func (f *Fake) downloadSingleURLLocked(
 	rawURL, downloadDir string,
 	request types.DownloadRequest,
-) (fileKey, filename string, size int64, ok bool) {
+	modTime uint64,
+	task *types.DownloadTask,
+) (ownedFile, string, int64, bool) {
 	content, seeded := f.downloadURLData[rawURL]
 	if !seeded {
 		content = []byte("fake-download-content:" + rawURL)
@@ -309,23 +387,34 @@ func (f *Fake) downloadSingleURLLocked(
 
 	urlHashes := f.downloadURLHashes[rawURL]
 
-	filename = request.Filename
+	filename := request.Filename
 	if filename == "" {
 		filename = filenameFromURL(rawURL)
 	}
 
 	if request.Hash != "" && !verifyDownloadHash(request.Hash, content, urlHashes) {
-		return "", filename, int64(len(content)), false
+		task.Error = types.DownloadTaskErrorBadHash
+
+		return ownedFile{}, filename, int64(len(content)), false
 	}
 
-	fileKey = joinFSKey(downloadDir, filename)
-	f.writeFileLocked(fileKey, content, detectContentType(filename))
+	fileKey := joinFSKey(downloadDir, filename)
+	if err := f.writeFileAtLocked(fileKey, content, detectContentType(filename), modTime, false); err != nil {
+		task.Error = types.DownloadTaskErrorCtxFileError
+
+		return ownedFile{}, filename, int64(len(content)), false
+	}
 
 	if len(urlHashes) > 0 {
 		f.fsEntries[fileKey].hashes = cloneHashes(urlHashes)
 	}
 
-	return fileKey, filename, int64(len(content)), true
+	owned := ownedFile{
+		key:        fileKey,
+		generation: f.fsEntries[fileKey].generation,
+	}
+
+	return owned, filename, int64(len(content)), true
 }
 
 func (f *Fake) executeDownloadLocked(
@@ -336,29 +425,31 @@ func (f *Fake) executeDownloadLocked(
 ) {
 	var totalSize int64
 
-	fileKeys := make([]string, 0, len(request.DownloadURLs))
+	ownedFiles := make([]ownedFile, 0, len(request.DownloadURLs))
 	taskName := request.Filename
+	modTime := unixUint64(now)
 
 	for _, rawURL := range request.DownloadURLs {
-		fileKey, filename, size, ok := f.downloadSingleURLLocked(rawURL, downloadDir, request)
+		failedTask := types.DownloadTask{
+			ID:                taskID,
+			CreatedTimestamp:  types.Timestamp{Time: now},
+			DownloadDirectory: types.Base64Path(downloadDir),
+		}
+
+		owned, filename, size, ok := f.downloadSingleURLLocked(rawURL, downloadDir, request, modTime, &failedTask)
 		if taskName == "" {
 			taskName = filename
 		}
 
 		if !ok {
-			f.recordFailedDownloadLocked(types.DownloadTask{
-				ID:                taskID,
-				Name:              taskName,
-				SizeBytes:         size,
-				Error:             types.DownloadTaskErrorBadHash,
-				CreatedTimestamp:  types.Timestamp{Time: now},
-				DownloadDirectory: types.Base64Path(downloadDir),
-			})
+			failedTask.Name = taskName
+			failedTask.SizeBytes = size
+			f.recordFailedDownloadLocked(failedTask)
 
 			return
 		}
 
-		fileKeys = append(fileKeys, fileKey)
+		ownedFiles = append(ownedFiles, owned)
 		totalSize += size
 	}
 
@@ -377,7 +468,7 @@ func (f *Fake) executeDownloadLocked(
 			DownloadDirectory:  types.Base64Path(downloadDir),
 			ArchivePassword:    request.ArchivePassword,
 		},
-		fileKeys: fileKeys,
+		ownedFiles: ownedFiles,
 	}
 }
 
@@ -431,8 +522,9 @@ func (f *Fake) DeleteDownloadTask(ctx context.Context, identifier int64) error {
 }
 
 // EraseDownloadTask removes both the download task record and any files it
-// wrote to the in-memory filesystem. Returns client.ErrTaskNotFound if the task
-// does not exist.
+// still owns in the in-memory filesystem (files overwritten later by a
+// different seed or operation are left intact). Returns client.ErrTaskNotFound
+// if the task does not exist.
 func (f *Fake) EraseDownloadTask(ctx context.Context, identifier int64) error {
 	if err := f.checkError(ctx, "EraseDownloadTask"); err != nil {
 		return err
@@ -446,8 +538,10 @@ func (f *Fake) EraseDownloadTask(ctx context.Context, identifier int64) error {
 		return client.ErrTaskNotFound
 	}
 
-	for _, key := range entry.fileKeys {
-		f.removePathLocked(key)
+	for _, owned := range entry.ownedFiles {
+		if current, exists := f.fsEntries[owned.key]; exists && current.generation == owned.generation {
+			f.removePathLocked(owned.key)
+		}
 	}
 
 	delete(f.downloadTasks, identifier)

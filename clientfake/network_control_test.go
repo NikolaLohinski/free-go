@@ -11,7 +11,7 @@ import (
 var _ = Describe("Profiles and Network Control", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 

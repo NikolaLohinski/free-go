@@ -3,7 +3,9 @@ package clientfake_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/clientfake"
@@ -15,7 +17,7 @@ import (
 var _ = Describe("Virtual Machines", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 
@@ -70,7 +72,7 @@ var _ = Describe("Virtual Machines", func() {
 		Expect(fake.StartVirtualMachine(ctx, vm.ID)).To(Succeed())
 
 		var ev types.Event
-		Eventually(evCh).Should(Receive(&ev))
+		Eventually(evCh).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&ev))
 		var change types.VmStateChange
 		Expect(json.Unmarshal(ev.Notification.Result, &change)).To(Succeed())
 		Expect(change).To(Equal(types.VmStateChange{ID: int(vm.ID), Status: types.RunningStatus}))
@@ -92,12 +94,12 @@ var _ = Describe("Virtual Machines", func() {
 		Expect(updated.Status).To(Equal(types.RunningStatus))
 
 		Expect(fake.StopVirtualMachine(ctx, vm.ID)).To(Succeed())
-		Eventually(evCh).Should(Receive(&ev))
+		Eventually(evCh).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&ev))
 		Expect(json.Unmarshal(ev.Notification.Result, &change)).To(Succeed())
 		Expect(change.Status).To(Equal(types.StoppedStatus))
 
 		Expect(fake.KillVirtualMachine(ctx, vm.ID)).To(Succeed())
-		Eventually(evCh).Should(Receive(&ev))
+		Eventually(evCh).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&ev))
 
 		cancel()
 		expectEventChannelClosed(ctx, evCh)
@@ -107,5 +109,20 @@ var _ = Describe("Virtual Machines", func() {
 		Expect(err).To(Equal(client.ErrVirtualMachineNotFound))
 		Expect(fake.StartVirtualMachine(ctx, 999)).To(Equal(client.ErrVirtualMachineNotFound))
 		Expect(fake.DeleteVirtualMachine(ctx, 999)).To(Equal(client.ErrVirtualMachineNotFound))
+
+		// Mirroring client/virtual_machines.go, UpdateVirtualMachine wraps *client.APIError
+		// rather than mapping to ErrVirtualMachineNotFound or ErrVirtualMachineNameTooLong.
+		_, err = fake.UpdateVirtualMachine(ctx, 999, types.VirtualMachinePayload{Name: "missing"})
+		Expect(errors.Is(err, client.ErrVirtualMachineNotFound)).To(BeFalse())
+		var apiErr *client.APIError
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("no_such_vm"))
+
+		_, err = fake.UpdateVirtualMachine(ctx, vm2.ID, types.VirtualMachinePayload{
+			Name: strings.Repeat("b", 31),
+		})
+		Expect(errors.Is(err, client.ErrVirtualMachineNameTooLong)).To(BeFalse())
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("invalid_arg"))
 	})
 })

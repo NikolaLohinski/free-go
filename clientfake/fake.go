@@ -31,16 +31,31 @@ const (
 var _ client.Client = (*Fake)(nil)
 
 // ErrorHook intercepts fake API calls and may return an error to inject
-// failures for a given client.Client method name.
+// failures for a given client.Client method name. It covers the 81
+// error-returning and iterator methods on client.Client (including ListFiles);
+// the 3 fluent configuration setters (WithAppID, WithPrivateToken,
+// WithHTTPClient) are not intercepted.
 type ErrorHook func(ctx context.Context, method string) error
 
-// Option configures a [Fake] created by [New].
-type Option func(*Fake)
+// Option configures a [Fake] created by [New]. Because its method is
+// unexported, options can only be applied by [New] during construction.
+type Option interface {
+	apply(fake *Fake)
+}
+
+type optionFunc func(*Fake)
+
+func (fn optionFunc) apply(fake *Fake) {
+	fn(fake)
+}
 
 // WithClock overrides the clock used by the fake for generated timestamps.
-// Passing nil leaves the default clock (time.Now) unchanged.
+// Passing nil leaves the default clock (time.Now) unchanged. The clock is
+// stored immutably at construction time and evaluated outside the fake's
+// internal mutex; callers should still keep the clock callback fast and
+// non-reentrant with respect to timestamp-generating operations.
 func WithClock(clock func() time.Time) Option {
-	return func(fake *Fake) {
+	return optionFunc(func(fake *Fake) {
 		if clock == nil {
 			return
 		}
@@ -53,35 +68,37 @@ func WithClock(clock func() time.Time) Option {
 				entry.modTime = now
 			}
 		}
-	}
+	})
 }
 
 // WithAPIVersion sets the initial APIVersion metadata returned by APIVersion.
 func WithAPIVersion(version types.APIVersion) Option {
-	return func(f *Fake) {
+	return optionFunc(func(f *Fake) {
 		f.apiVersion = version
-	}
+	})
 }
 
 // WithPermissions sets the initial Permissions returned by Login.
 func WithPermissions(permissions types.Permissions) Option {
-	return func(f *Fake) {
+	return optionFunc(func(f *Fake) {
 		f.permissions = permissions
-	}
+	})
 }
 
 // WithSystemInfo sets the initial SystemConfig returned by GetSystemInfo.
 func WithSystemInfo(info types.SystemConfig) Option {
-	return func(f *Fake) {
+	return optionFunc(func(f *Fake) {
 		f.systemInfo = info
-	}
+	})
 }
 
-// WithErrorHook sets the initial global ErrorHook invoked before every API method.
+// WithErrorHook sets the initial global ErrorHook invoked before every
+// error-returning or iterator method on client.Client (81 methods; excludes
+// WithAppID, WithPrivateToken, and WithHTTPClient).
 func WithErrorHook(hook ErrorHook) Option {
-	return func(f *Fake) {
+	return optionFunc(func(f *Fake) {
 		f.errorHook = hook
-	}
+	})
 }
 
 // Fake is a stateful, concurrency-safe in-memory Freebox API client fake.
@@ -114,6 +131,7 @@ type Fake struct {
 	nextFSTaskID      int64
 	nextDownloadID    int64
 	nextUploadID      int64
+	nextFSGen         uint64
 
 	// Network, LAN, DHCP, and port forwarding state.
 	lanConfig        types.LanConfig
@@ -189,18 +207,20 @@ func New(opts ...Option) *Fake {
 	now := fake.nowUnixUint64()
 	fake.fsEntries = map[string]*fsEntry{
 		"": {
-			isDir:   true,
-			modTime: now,
+			isDir:      true,
+			modTime:    now,
+			generation: fake.nextGenLocked(),
 		},
 		"Freebox": {
-			isDir:   true,
-			modTime: now,
+			isDir:      true,
+			modTime:    now,
+			generation: fake.nextGenLocked(),
 		},
 	}
 
 	for _, opt := range opts {
 		if opt != nil {
-			opt(fake)
+			opt.apply(fake)
 		}
 	}
 
@@ -397,8 +417,8 @@ func (f *Fake) nowUnix() int64 {
 	return f.now().Unix()
 }
 
-func (f *Fake) nowUnixUint64() uint64 {
-	sec := f.now().Unix()
+func unixUint64(ts time.Time) uint64 {
+	sec := ts.Unix()
 	if sec < 0 {
 		return 0
 	}
@@ -406,8 +426,19 @@ func (f *Fake) nowUnixUint64() uint64 {
 	return uint64(sec)
 }
 
+func (f *Fake) nowUnixUint64() uint64 {
+	return unixUint64(f.now())
+}
+
+func (f *Fake) nextGenLocked() uint64 {
+	f.nextFSGen++
+
+	return f.nextFSGen
+}
+
 // SetErrorHook registers a global error-injection hook invoked before every
-// API method. Passing nil removes the hook.
+// error-returning or iterator method on client.Client (81 methods; excludes
+// WithAppID, WithPrivateToken, and WithHTTPClient). Passing nil removes the hook.
 func (f *Fake) SetErrorHook(hook ErrorHook) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -416,7 +447,9 @@ func (f *Fake) SetErrorHook(hook ErrorHook) {
 }
 
 // SetMethodError registers a persistent error returned on every call to the
-// named client.Client method. Passing a nil error clears the entry.
+// named client.Client method (any of the 81 error-returning/iterator methods;
+// fluent setters WithAppID, WithPrivateToken, and WithHTTPClient are not
+// intercepted). Passing a nil error clears the entry.
 func (f *Fake) SetMethodError(method string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -431,8 +464,9 @@ func (f *Fake) SetMethodError(method string, err error) {
 }
 
 // SetMethodErrorOnce registers a one-shot error returned on the next call to
-// the named client.Client method and then automatically cleared. Passing a nil
-// error clears any pending one-shot error for that method.
+// the named client.Client method (any of the 81 error-returning/iterator
+// methods) and then automatically cleared. Passing a nil error clears any
+// pending one-shot error for that method.
 func (f *Fake) SetMethodErrorOnce(method string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

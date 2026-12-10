@@ -14,7 +14,7 @@ import (
 var _ = Describe("Downloads", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 
@@ -209,6 +209,99 @@ var _ = Describe("Downloads", func() {
 		fetchedShadowed := fetchedShadowedCfg.BlockList.Sources.(ShadowedSources)
 		Expect(fetchedShadowed.BaseSources.URLs).To(Equal([]string{"https://example.com/default.txt"}))
 		Expect(fetchedShadowed.URLs).To(Equal([]string{"https://example.com/override.txt"}))
+	})
+
+	It("isolates unexported embedded pointer promoted slices and rejects cyclic BlockList.Sources graphs", func(ctx SpecContext) {
+		type hiddenPtrBase struct {
+			Tags []string
+		}
+		type embeddedPtrSources struct {
+			*hiddenPtrBase
+		}
+
+		input := embeddedPtrSources{
+			hiddenPtrBase: &hiddenPtrBase{Tags: []string{"ads", "malware"}},
+		}
+
+		updated, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			MaxDownloadingTasks: 7,
+			BlockList:           types.DlBlockListConfig{Sources: input},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		// Mutate input's promoted slice through the unexported embedded pointer.
+		input.Tags[0] = "mutated-input"
+
+		// Mutate output's promoted slice through the unexported embedded pointer.
+		returned := updated.BlockList.Sources.(embeddedPtrSources)
+		returned.Tags[1] = "mutated-return"
+
+		fetched, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		fetchedSources := fetched.BlockList.Sources.(embeddedPtrSources)
+		Expect(fetchedSources.Tags).To(Equal([]string{"ads", "malware"}))
+
+		// Cyclic map graph returns a clean error without panicking or mutating stored state.
+		cyclicMap := map[string]any{}
+		cyclicMap["self"] = cyclicMap
+		_, err = fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			MaxDownloadingTasks: 99,
+			BlockList:           types.DlBlockListConfig{Sources: cyclicMap},
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cyclic"))
+
+		// Cyclic pointer graph returns a clean error without panicking.
+		type node struct {
+			Next *node
+		}
+		cyclicNode := &node{}
+		cyclicNode.Next = cyclicNode
+		_, err = fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			MaxDownloadingTasks: 99,
+			BlockList:           types.DlBlockListConfig{Sources: cyclicNode},
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cyclic"))
+
+		// Cyclic slice graph returns a clean error without panicking.
+		cyclicSlice := make([]any, 1)
+		cyclicSlice[0] = cyclicSlice
+		_, err = fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			MaxDownloadingTasks: 99,
+			BlockList:           types.DlBlockListConfig{Sources: cyclicSlice},
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cyclic"))
+
+		// SeedDownloadConfiguration with cyclic graph must not panic or corrupt stored config.
+		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+			MaxDownloadingTasks: 88,
+			BlockList:           types.DlBlockListConfig{Sources: cyclicMap},
+		})
+
+		afterCycles, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(afterCycles.MaxDownloadingTasks).To(Equal(7))
+	})
+
+	It("preserves a later re-seeded file when erasing an earlier download task at the same path", func(ctx SpecContext) {
+		fake.SeedDownloadURL("https://example.com/shared.bin", []byte("download-A"))
+		taskA, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs:      []string{"https://example.com/shared.bin"},
+			DownloadDirectory: "/Freebox/dl",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		// Overwrite the same path with a later seed B.
+		fake.SeedFile("/Freebox/dl/shared.bin", []byte("seeded-B"), "application/octet-stream")
+
+		// Erasing download A must remove task A without removing B.
+		Expect(fake.EraseDownloadTask(ctx, taskA)).To(Succeed())
+
+		file, err := fake.GetFile(ctx, "/Freebox/dl/shared.bin")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(file.Content)).To(Equal([]byte("seeded-B")))
 	})
 
 	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func(ctx SpecContext) {

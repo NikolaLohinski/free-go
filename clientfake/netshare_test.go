@@ -10,7 +10,7 @@ import (
 var _ = Describe("Netshare (Samba and AFP)", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 

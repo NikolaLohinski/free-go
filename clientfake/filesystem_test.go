@@ -18,7 +18,7 @@ import (
 var _ = Describe("Filesystem", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 
@@ -49,15 +49,24 @@ var _ = Describe("Filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(data)).To(Equal("hello world"))
 
+		// Mirroring client/filesystem.go, GetFile on a directory or missing path
+		// returns an HTTP-status error rather than client.ErrPathNotFound.
 		_, err = fake.GetFile(ctx, "/Freebox/docs")
-		Expect(err).To(Equal(client.ErrPathNotFound))
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeFalse())
+		Expect(err.Error()).To(ContainSubstring("400"))
+
+		_, err = fake.GetFile(ctx, "/Freebox/does-not-exist")
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeFalse())
+		Expect(err.Error()).To(ContainSubstring("404"))
 
 		_, err = fake.GetFileInfo(ctx, "/Freebox/does-not-exist")
 		Expect(err).To(Equal(client.ErrPathNotFound))
 	})
 
 	Describe("ListFiles iterator", func() {
-		BeforeEach(func() {
+		BeforeEach(func(_ SpecContext) {
 			fake.SeedDirectory("/Freebox/list")
 			fake.SeedFile("/Freebox/list/c.txt", []byte("c"), "")
 			fake.SeedFile("/Freebox/list/a.txt", []byte("a"), "")
@@ -155,6 +164,29 @@ var _ = Describe("Filesystem", func() {
 				}
 			}
 			Expect(visited).To(Equal(3))
+		})
+
+		It("re-checks context cancellation after the error hook even on an empty directory", func(ctx SpecContext) {
+			fake.SeedDirectory("/Freebox/empty")
+			listCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			fake.SetErrorHook(func(_ context.Context, method string) error {
+				if method == "ListFiles" {
+					cancel()
+				}
+
+				return nil
+			})
+
+			var yieldedErr error
+			count := 0
+			for _, err := range fake.ListFiles(listCtx, "/Freebox/empty") {
+				count++
+				yieldedErr = err
+			}
+			Expect(count).To(Equal(1))
+			Expect(errors.Is(yieldedErr, context.Canceled)).To(BeTrue())
 		})
 	})
 
@@ -292,5 +324,101 @@ var _ = Describe("Filesystem", func() {
 		_, err = fake.GetHashResult(ctx, task.ID)
 		Expect(err).To(Equal(client.ErrTaskNotFound))
 		Expect(fake.DeleteFileSystemTask(ctx, task.ID)).To(Equal(client.ErrTaskNotFound))
+	})
+
+	It("enforces per-method destination-conflict semantics, rejects unknown modes, and preserves filesystem invariants", func(ctx SpecContext) {
+		// Regular-file destination ancestor case (Final Semantics B):
+		// - CreateDirectory -> errors.Is(err, client.ErrDestinationConflict) == true
+		// - MoveFiles       -> errors.Is(err, client.ErrDestinationConflict) == true (source preserved)
+		// - CopyFiles       -> errors.Is(err, client.ErrDestinationConflict) == false,
+		//                      errors.As(err, &apiErr) == true with Code "destination_conflict" (source preserved)
+		fake.SeedFile("/Freebox/blocker.txt", []byte("file"), "text/plain")
+		fake.SeedFile("/Freebox/source.txt", []byte("keep-me"), "text/plain")
+
+		_, err := fake.CreateDirectory(ctx, "/Freebox/blocker.txt", "child")
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+
+		_, err = fake.MoveFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/blocker.txt/child.txt", types.FileMoveModeOverwrite)
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/source.txt")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = fake.CopyFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/blocker.txt/child.txt", types.FileCopyModeOverwrite)
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		var apiErr *client.APIError
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("destination_conflict"))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/source.txt")
+		Expect(err).NotTo(HaveOccurred())
+
+		// Existing destination with empty mode follows the same per-method mapping.
+		fake.SeedFile("/Freebox/existing.txt", []byte("old"), "text/plain")
+		_, err = fake.MoveFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/existing.txt", "")
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/source.txt")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = fake.CopyFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/existing.txt", "")
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("destination_conflict"))
+
+		// Unrecognized transfer modes are rejected without overwriting existing entries.
+		_, err = fake.MoveFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/existing.txt", types.FileMoveMode("bogus"))
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("invalid_arg"))
+		_, err = fake.CopyFiles(ctx, []string{"/Freebox/source.txt"}, "/Freebox/existing.txt", types.FileCopyMode("bogus"))
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("invalid_arg"))
+
+		// SeedFile/SeedDirectory beneath a regular file are refused (no children under a file).
+		fake.SeedFile("/Freebox/blocker.txt/nested.txt", []byte("nope"), "text/plain")
+		fake.SeedDirectory("/Freebox/blocker.txt/subdir")
+		_, err = fake.GetFileInfo(ctx, "/Freebox/blocker.txt/nested.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/blocker.txt/subdir")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// Replacing a directory with a file removes all descendants (no orphans).
+		fake.SeedFile("/Freebox/tree/sub/leaf.txt", []byte("leaf"), "text/plain")
+		fake.SeedFile("/Freebox/tree", []byte("now-a-file"), "text/plain")
+		_, err = fake.GetFileInfo(ctx, "/Freebox/tree/sub")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/tree/sub/leaf.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// A path cannot be both a directory and a virtual disk.
+		fake.SeedDirectory("/Freebox/vd-dir")
+		fake.SeedVirtualDisk("/Freebox/vd-dir", types.VirtualDiskInfo{Type: types.QCow2Disk, VirtualSize: 1024})
+		_, err = fake.GetVirtualDiskInfo(ctx, "/Freebox/vd-dir")
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
+
+		fake.SeedVirtualDisk("/Freebox/vd-file.qcow2", types.VirtualDiskInfo{Type: types.QCow2Disk, VirtualSize: 1024})
+		fake.SeedDirectory("/Freebox/vd-file.qcow2")
+		_, err = fake.GetVirtualDiskInfo(ctx, "/Freebox/vd-file.qcow2")
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
+
+		// Extensionless archive extract onto its own source fails with FileTaskErrorSameFile
+		// without overwriting or deleting the source even when DeleteArchive is true.
+		fake.SeedFile("/Freebox/rawarchive", []byte("keep-archive"), "application/octet-stream")
+		sameExtract, err := fake.ExtractFile(ctx, types.ExtractFilePayload{
+			Src:           types.Base64Path("/Freebox/rawarchive"),
+			Dst:           types.Base64Path("/Freebox"),
+			Overwrite:     true,
+			DeleteArchive: true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sameExtract.State).To(Equal(types.FileTaskStateFailed))
+		Expect(sameExtract.Error).To(Equal(types.FileTaskErrorSameFile))
+		f, err := fake.GetFile(ctx, "/Freebox/rawarchive")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(f.Content)).To(Equal([]byte("keep-archive")))
+
+		// Removing "/" removes all descendants cleanly.
+		rmRoot, err := fake.RemoveFiles(ctx, []string{"/"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rmRoot.State).To(Equal(types.FileTaskStateDone))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/rawarchive")
+		Expect(err).To(Equal(client.ErrPathNotFound))
 	})
 })

@@ -163,7 +163,9 @@ func (f *Fake) GetVirtualMachine(ctx context.Context, identifier int64) (types.V
 }
 
 // UpdateVirtualMachine updates the configuration of an existing virtual
-// machine, preserving its ID, MAC address, and current power status.
+// machine, preserving its ID, MAC address, and current power status. Mirroring
+// the real client, API rejections wrap *client.APIError rather than mapping to
+// sentinel errors.
 func (f *Fake) UpdateVirtualMachine(
 	ctx context.Context,
 	identifier int64,
@@ -174,7 +176,10 @@ func (f *Fake) UpdateVirtualMachine(
 	}
 
 	if len(payload.Name) > maxVirtualMachineNameLength {
-		return types.VirtualMachine{}, client.ErrVirtualMachineNameTooLong
+		return types.VirtualMachine{}, fmt.Errorf("failed to PUT to vm/%d endpoint: %w", identifier, &client.APIError{
+			Code:    "invalid_arg",
+			Message: "virtual machine name must be less than 30 characters",
+		})
 	}
 
 	f.mu.Lock()
@@ -182,7 +187,10 @@ func (f *Fake) UpdateVirtualMachine(
 
 	existing, ok := f.vms[identifier]
 	if !ok {
-		return types.VirtualMachine{}, client.ErrVirtualMachineNotFound
+		return types.VirtualMachine{}, fmt.Errorf("failed to PUT to vm/%d endpoint: %w", identifier, &client.APIError{
+			Code:    "no_such_vm",
+			Message: "virtual machine not found",
+		})
 	}
 
 	updated := types.VirtualMachine{
@@ -251,24 +259,32 @@ func (f *Fake) KillVirtualMachine(ctx context.Context, identifier int64) error {
 }
 
 func (f *Fake) setVMStatus(identifier int64, status string) error {
+	desc := types.EventDescription{
+		Source: types.EventSourceVM,
+		Name:   types.EventStateChanged,
+	}
+
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	machine, ok := f.vms[identifier]
 	if !ok {
+		f.mu.Unlock()
+
 		return client.ErrVirtualMachineNotFound
 	}
 
 	machine.Status = status
 	f.vms[identifier] = machine
+	targets := f.matchingSubscribersLocked(desc)
 
-	f.emitEventLocked(types.EventDescription{
-		Source: types.EventSourceVM,
-		Name:   types.EventStateChanged,
-	}, types.VmStateChange{
+	f.mu.Unlock()
+
+	if event, built := buildNotificationEvent(desc, types.VmStateChange{
 		ID:     int(identifier),
 		Status: status,
-	})
+	}); built {
+		deliverEvent(targets, event)
+	}
 
 	return nil
 }

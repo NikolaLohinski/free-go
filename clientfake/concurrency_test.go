@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/nikolalohinski/free-go/clientfake"
 	"github.com/nikolalohinski/free-go/types"
@@ -12,61 +13,82 @@ import (
 )
 
 var _ = Describe("Concurrency", func() {
-	It("handles concurrent reads, writes, ListFiles iterations, and event fan-out safely under -race", func(ctx SpecContext) {
+	It("handles parallel reads, writes, ListFiles, and event cancellation under active publishers without data races or leaks", func(ctx SpecContext) {
 		fake := clientfake.New()
 		fake.SeedDirectory("/Freebox/concurrent")
 
-		evCtx, cancelEvents := context.WithCancel(ctx)
-		defer cancelEvents()
+		evCtx, cancelEv := context.WithCancel(ctx)
+		defer cancelEv()
 
 		evCh, err := fake.ListenEvents(evCtx, nil)
 		Expect(err).NotTo(HaveOccurred())
 
-		var drainWG sync.WaitGroup
-		drainWG.Add(1)
+		const workers = 8
+		const iterations = 20
+
+		// Start draining events in parallel so blocking backpressure flows smoothly
+		// until evCtx is canceled mid-flight while publishers are still running.
+		drainDone := make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
-			defer drainWG.Done()
+			defer close(drainDone)
+
 			for range evCh {
 			}
 		}()
 
-		const workers = 8
-		const iterations = 10
-
 		var wg sync.WaitGroup
 		wg.Add(workers)
+
+		midFlight := make(chan struct{})
+		var cancelOnce sync.Once
+
 		for workerIdx := range workers {
 			go func(id int) {
 				defer GinkgoRecover()
 				defer wg.Done()
 
 				for iterIdx := range iterations {
-					filePath := fmt.Sprintf("/Freebox/concurrent/w%d-f%d.txt", id, iterIdx)
-					fake.SeedFile(filePath, []byte("data"), "text/plain")
+					if iterIdx == iterations/2 {
+						cancelOnce.Do(func() {
+							cancelEv()
+							close(midFlight)
+						})
+					}
+
+					filePath := fmt.Sprintf("/Freebox/concurrent/w%d-%d.txt", id, iterIdx)
+					fake.SeedFile(filePath, []byte("payload"), "text/plain")
 
 					for _, listErr := range fake.ListFiles(ctx, "/Freebox/concurrent") {
 						Expect(listErr).NotTo(HaveOccurred())
 					}
 
-					vm, vmErr := fake.CreateVirtualMachine(ctx, types.VirtualMachinePayload{
-						Name:   fmt.Sprintf("vm-%d-%d", id, iterIdx),
-						VCPUs:  1,
-						Memory: 256,
+					vm, createErr := fake.CreateVirtualMachine(ctx, types.VirtualMachinePayload{
+						Name:     fmt.Sprintf("vm-%d-%d", id, iterIdx),
+						Memory:   128,
+						VCPUs:    1,
+						DiskPath: types.Base64Path(filePath),
+						DiskType: types.QCow2Disk,
+						OS:       types.DebianOS,
 					})
-					Expect(vmErr).NotTo(HaveOccurred())
+					Expect(createErr).NotTo(HaveOccurred())
 					Expect(fake.StartVirtualMachine(ctx, vm.ID)).To(Succeed())
-					Expect(fake.StopVirtualMachine(ctx, vm.ID)).To(Succeed())
+					Expect(fake.KillVirtualMachine(ctx, vm.ID)).To(Succeed())
+					Expect(fake.DeleteVirtualMachine(ctx, vm.ID)).To(Succeed())
 				}
 			}(workerIdx)
 		}
 
-		wg.Wait()
-		cancelEvents()
-		drainWG.Wait()
+		workersDone := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(workersDone)
 
-		vms, err := fake.ListVirtualMachines(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(vms).To(HaveLen(workers * iterations))
+			wg.Wait()
+		}()
+
+		Eventually(midFlight).WithContext(ctx).WithTimeout(5 * time.Second).Should(BeClosed())
+		Eventually(drainDone).WithContext(ctx).WithTimeout(5 * time.Second).Should(BeClosed())
+		Eventually(workersDone).WithContext(ctx).WithTimeout(10 * time.Second).Should(BeClosed())
 	})
 })

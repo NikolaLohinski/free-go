@@ -13,7 +13,7 @@ import (
 var _ = Describe("Network, DHCP, LAN, and port forwarding", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 

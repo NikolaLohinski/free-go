@@ -93,7 +93,7 @@ fake.SeedProfile(types.Profile{ID: 1, Name: "Home"})
 fake.SetMethodErrorOnce("GetSystemInfo", errors.New("temporary failure"))
 ```
 
-`*clientfake.Fake` implements every method of `client.Client`, is safe for concurrent use, and supports functional options (`WithClock`, `WithAPIVersion`, `WithPermissions`, `WithSystemInfo`, `WithErrorHook`), `Seed*` fixture helpers, and error-injection hooks.
+`*clientfake.Fake` implements every method of `client.Client`, is safe for concurrent use, and supports constructor options (`WithClock`, `WithAPIVersion`, `WithPermissions`, `WithSystemInfo`, `WithErrorHook`), `Seed*` fixture helpers, and error-injection hooks (covering the 81 error-returning/iterator methods; fluent setters are not intercepted). See the `clientfake` package doc for the supported contract and known divergences (synchronous task completion, offline auth/payloads, unsupported upload resume, and clean event channel close on cancellation).
 
 ## Generating credentials
 

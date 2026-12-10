@@ -14,6 +14,7 @@ import (
 type uploadEntry struct {
 	task      types.UploadTask
 	targetKey string
+	force     string
 }
 
 type uploadWriter struct {
@@ -21,12 +22,22 @@ type uploadWriter struct {
 	taskID    int64
 	targetKey string
 	filename  string
+	force     string
 	buf       bytes.Buffer
 	closed    bool
-	published bool
+	oversized bool
+}
+
+func uploadConflictErr(message string) error {
+	return fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+		ErrorCode: "conflict",
+		Message:   message,
+	})
 }
 
 func (w *uploadWriter) Write(chunk []byte) (int, error) {
+	now := w.fake.now().UTC()
+
 	w.fake.mu.Lock()
 	defer w.fake.mu.Unlock()
 
@@ -43,15 +54,25 @@ func (w *uploadWriter) Write(chunk []byte) (int, error) {
 		return 0, fmt.Errorf("upload task %d is %q", w.taskID, entry.task.Status)
 	}
 
+	// Reject any write that would exceed the declared upload size without
+	// advancing the written counter or buffering bytes. In the real client
+	// (client/file_upload.go), ChunkWriter.Write advances w.written only by
+	// what the box accepted and returns io.ErrShortWrite when written !=
+	// len(data). Note a real-client caveat: a caller ignoring io.ErrShortWrite
+	// on a partial acceptance could still reach w.written == w.expected and
+	// finalize a truncated upload; the fake intentionally refuses the entire
+	// oversized write without advancing Uploaded so Close() always takes the
+	// cancel branch and never publishes a truncated file.
+	if entry.task.Uploaded+int64(len(chunk)) > entry.task.Size {
+		w.oversized = true
+		entry.task.LastUpdate = types.Timestamp{Time: now}
+
+		return 0, io.ErrShortWrite
+	}
+
 	written, err := w.buf.Write(chunk)
 	entry.task.Uploaded += int64(written)
-	entry.task.LastUpdate = types.Timestamp{Time: w.fake.now().UTC()}
-
-	if entry.task.Size > 0 && entry.task.Uploaded >= entry.task.Size && !w.published {
-		entry.task.Status = types.UploadTaskStatusDone
-		w.published = true
-		w.fake.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
-	}
+	entry.task.LastUpdate = types.Timestamp{Time: now}
 
 	if err != nil {
 		return written, fmt.Errorf("buffer upload task %d bytes: %w", w.taskID, err)
@@ -61,6 +82,9 @@ func (w *uploadWriter) Write(chunk []byte) (int, error) {
 }
 
 func (w *uploadWriter) Close() error {
+	now := w.fake.now().UTC()
+	modTime := unixUint64(now)
+
 	w.fake.mu.Lock()
 	defer w.fake.mu.Unlock()
 
@@ -75,27 +99,106 @@ func (w *uploadWriter) Close() error {
 		return nil
 	}
 
-	entry.task.LastUpdate = types.Timestamp{Time: w.fake.now().UTC()}
+	entry.task.LastUpdate = types.Timestamp{Time: now}
 
-	if entry.task.Size > 0 && entry.task.Uploaded < entry.task.Size {
+	// Mirror client/file_upload.go ChunkWriter.Close: finalize only when
+	// written == expected (and no oversized write occurred); otherwise cancel
+	// without publishing any file.
+	if w.oversized || entry.task.Uploaded != entry.task.Size {
 		entry.task.Status = types.UploadTaskStatusCancelled
 
 		return nil
 	}
 
+	if w.force == string(types.FileUploadStartActionForceMissing) {
+		if _, exists := w.fake.fsEntries[w.targetKey]; exists {
+			entry.task.Status = types.UploadTaskStatusConflict
+
+			return uploadConflictErr("destination already exists")
+		}
+	}
+
+	contentType := detectContentType(w.filename)
+	if err := w.fake.writeFileAtLocked(w.targetKey, w.buf.Bytes(), contentType, modTime, false); err != nil {
+		entry.task.Status = types.UploadTaskStatusFailed
+
+		return fmt.Errorf("finalize upload: %w", err)
+	}
+
 	entry.task.Status = types.UploadTaskStatusDone
 
-	if !w.published {
-		w.published = true
-		w.fake.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
+	return nil
+}
+
+func (f *Fake) validateUploadDestLocked(targetKey, force string) error {
+	if targetKey == "" {
+		return uploadConflictErr("destination is a directory")
+	}
+
+	if f.hasFileAncestorLocked(targetKey) {
+		return fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+			ErrorCode: "not_a_dir",
+			Message:   "parent path is not a directory",
+		})
+	}
+
+	if existing, exists := f.fsEntries[targetKey]; exists {
+		if existing.isDir {
+			return uploadConflictErr("destination is a directory")
+		}
+
+		if force == string(types.FileUploadStartActionForceMissing) {
+			return uploadConflictErr("destination already exists")
+		}
+	}
+
+	if force == string(types.FileUploadStartActionForceMissing) && f.hasInProgressUploadLocked(targetKey) {
+		return uploadConflictErr("upload already in progress for destination")
 	}
 
 	return nil
 }
 
+func (f *Fake) hasInProgressUploadLocked(targetKey string) bool {
+	for _, entry := range f.uploadTasks {
+		if entry.targetKey == targetKey && entry.task.Status == types.UploadTaskStatusInProgress {
+			return true
+		}
+	}
+
+	return false
+}
+
+func validateUploadStartInput(input types.FileUploadStartActionInput) error {
+	if input.Size < 0 {
+		return fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+			ErrorCode: "invalid_size",
+			Message:   "upload size must be non-negative",
+		})
+	}
+
+	switch input.Force {
+	case "", types.FileUploadStartActionForceOverwrite, types.FileUploadStartActionForceMissing:
+		return nil
+	case types.FileUploadStartActionForceResume:
+		return fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+			ErrorCode: "unsupported",
+			Message:   "upload resume is not supported",
+		})
+	default:
+		return fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+			ErrorCode: "invalid_arg",
+			Message:   fmt.Sprintf("unsupported upload force mode %q", input.Force),
+		})
+	}
+}
+
 // FileUploadStart initiates an in-memory file upload and returns a writer and
-// upload task ID. When input.Force is FileUploadStartActionForceMissing and the
-// destination already exists, client.ErrDestinationConflict is returned.
+// upload task ID. It mirrors client/file_upload.go: conflicts return a wrapped
+// *types.WebSocketResponseError with ErrorCode "conflict" (including competing
+// in-progress ForceMissing uploads), ForceResume is rejected as unsupported,
+// oversized writes return io.ErrShortWrite without advancing Uploaded, and the
+// file is published on Close only when Uploaded == Size.
 func (f *Fake) FileUploadStart(
 	ctx context.Context,
 	input types.FileUploadStartActionInput,
@@ -104,17 +207,20 @@ func (f *Fake) FileUploadStart(
 		return nil, 0, err
 	}
 
+	if err := validateUploadStartInput(input); err != nil {
+		return nil, 0, err
+	}
+
+	now := f.now().UTC()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	targetKey := joinFSKey(string(input.Dirname), input.Filename)
-	if input.Force == types.FileUploadStartActionForceMissing {
-		if _, exists := f.fsEntries[targetKey]; exists {
-			return nil, 0, client.ErrDestinationConflict
-		}
+	if err := f.validateUploadDestLocked(targetKey, string(input.Force)); err != nil {
+		return nil, 0, err
 	}
 
-	now := f.now().UTC()
 	f.nextUploadID++
 	taskID := f.nextUploadID
 
@@ -132,6 +238,7 @@ func (f *Fake) FileUploadStart(
 	f.uploadTasks[taskID] = &uploadEntry{
 		task:      task,
 		targetKey: targetKey,
+		force:     string(input.Force),
 	}
 
 	writer := &uploadWriter{
@@ -139,6 +246,7 @@ func (f *Fake) FileUploadStart(
 		taskID:    taskID,
 		targetKey: targetKey,
 		filename:  input.Filename,
+		force:     string(input.Force),
 	}
 
 	return writer, taskID, nil
@@ -194,6 +302,8 @@ func (f *Fake) CancelUploadTask(ctx context.Context, identifier int64) error {
 		return err
 	}
 
+	now := f.now().UTC()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -206,7 +316,7 @@ func (f *Fake) CancelUploadTask(ctx context.Context, identifier int64) error {
 		entry.task.Status = types.UploadTaskStatusCancelled
 	}
 
-	entry.task.LastUpdate = types.Timestamp{Time: f.now().UTC()}
+	entry.task.LastUpdate = types.Timestamp{Time: now}
 
 	return nil
 }

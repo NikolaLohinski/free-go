@@ -4,24 +4,52 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"sync"
 
 	"github.com/nikolalohinski/free-go/types"
 )
 
-const eventChannelBuffer = 64
+// realEventChannelBuffer matches the buffered channel capacity used by the real
+// client's ListenEvents implementation (client/events.go).
+const realEventChannelBuffer = 10
 
 type eventSubscriber struct {
 	ch     chan types.Event
+	done   chan struct{}
 	filter map[string]struct{}
+
+	sendMu sync.RWMutex
 	closed bool
+}
+
+func (s *eventSubscriber) send(event types.Event) {
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+
+	if s.closed {
+		return
+	}
+
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+
+	select {
+	case s.ch <- event:
+	case <-s.done:
+	}
 }
 
 // ListenEvents subscribes to fake WebSocket events matching any of the
 // requested EventDescription filters (or all events when events is empty).
-// Each subscriber receives a 64-slot buffered channel; events emitted while
-// the buffer is full are dropped without blocking. When ctx is canceled, the
-// subscriber is unregistered and the returned channel is closed without
-// leaving a parked goroutine behind.
+// Each subscriber receives a 10-slot buffered channel matching the real client's
+// ListenEvents capacity, with blocking backpressure (events are never dropped
+// silently while the subscriber is active). When ctx is canceled, any blocked
+// emitter is unblocked, the subscriber is unregistered, and the returned
+// channel is closed without leaving a parked goroutine behind.
 func (f *Fake) ListenEvents(ctx context.Context, events []types.EventDescription) (chan types.Event, error) {
 	if err := f.checkError(ctx, "ListenEvents"); err != nil {
 		return nil, err
@@ -39,7 +67,8 @@ func (f *Fake) ListenEvents(ctx context.Context, events []types.EventDescription
 	}
 
 	sub := &eventSubscriber{
-		ch:     make(chan types.Event, eventChannelBuffer),
+		ch:     make(chan types.Event, realEventChannelBuffer),
+		done:   make(chan struct{}),
 		filter: filter,
 	}
 
@@ -50,25 +79,25 @@ func (f *Fake) ListenEvents(ctx context.Context, events []types.EventDescription
 	f.mu.Unlock()
 
 	context.AfterFunc(ctx, func() {
+		close(sub.done)
+
 		f.mu.Lock()
-		defer f.mu.Unlock()
+		delete(f.subscribers, subID)
+		f.mu.Unlock()
 
-		if existing, ok := f.subscribers[subID]; ok {
-			delete(f.subscribers, subID)
-
-			if !existing.closed {
-				existing.closed = true
-				close(existing.ch)
-			}
-		}
+		sub.sendMu.Lock()
+		sub.closed = true
+		close(sub.ch)
+		sub.sendMu.Unlock()
 	})
 
 	return sub.ch, nil
 }
 
 // EmitEvent marshals result into a successful WebSocketNotification matching
-// desc and delivers it nonblockingly into each matching active subscriber's
-// 64-slot buffer, dropping the event for any subscriber whose buffer is full.
+// desc and delivers it to every matching active subscriber. Delivery blocks on
+// a full subscriber buffer until the consumer reads or cancels its context,
+// matching the real client's backpressure semantics without silent drops.
 func (f *Fake) EmitEvent(desc types.EventDescription, result any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
@@ -90,23 +119,25 @@ func (f *Fake) EmitEvent(desc types.EventDescription, result any) error {
 	return nil
 }
 
-// EmitRawEvent delivers a pre-constructed Event nonblockingly into each
-// matching active subscriber's 64-slot buffer, dropping the event for any
-// subscriber whose buffer is full.
+// EmitRawEvent delivers a pre-constructed Event (including error events) to
+// every matching active subscriber. Delivery occurs outside the fake's state
+// mutex, clones mutable payload and error fields per subscriber, and blocks on
+// a full subscriber buffer until the consumer reads or cancels its context.
 func (f *Fake) EmitRawEvent(desc types.EventDescription, event types.Event) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	targets := f.matchingSubscribersLocked(desc)
+	f.mu.RUnlock()
 
-	f.emitRawEventLocked(desc, event)
+	deliverEvent(targets, event)
 }
 
-func (f *Fake) emitEventLocked(desc types.EventDescription, result any) {
+func buildNotificationEvent(desc types.EventDescription, result any) (types.Event, bool) {
 	raw, err := json.Marshal(result)
 	if err != nil {
-		return
+		return types.Event{}, false
 	}
 
-	f.emitRawEventLocked(desc, types.Event{
+	return types.Event{
 		Notification: types.WebSocketNotification{
 			Action:  types.WebSocketAction(desc.String()),
 			Success: true,
@@ -114,7 +145,66 @@ func (f *Fake) emitEventLocked(desc types.EventDescription, result any) {
 			Event:   desc.Name,
 			Result:  raw,
 		},
-	})
+	}, true
+}
+
+func (f *Fake) matchingSubscribersLocked(desc types.EventDescription) []*eventSubscriber {
+	key := desc.String()
+	targets := make([]*eventSubscriber, 0, len(f.subscribers))
+
+	for _, sub := range f.subscribers {
+		if len(sub.filter) > 0 {
+			if _, ok := sub.filter[key]; !ok {
+				continue
+			}
+		}
+
+		targets = append(targets, sub)
+	}
+
+	return targets
+}
+
+func deliverEvent(targets []*eventSubscriber, event types.Event) {
+	for _, sub := range targets {
+		sub.send(cloneEvent(event))
+	}
+}
+
+func hasExportedField(structType reflect.Type) bool {
+	for idx := range structType.NumField() {
+		if structType.Field(idx).IsExported() {
+			return true
+		}
+	}
+
+	return false
+}
+
+func cloneError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	val := reflect.ValueOf(err)
+	if val.Kind() != reflect.Pointer || val.IsNil() || val.Elem().Kind() != reflect.Struct {
+		return err
+	}
+
+	if !hasExportedField(val.Elem().Type()) {
+		return err
+	}
+
+	cloned, cloneErr := cloneReflectValue(val, make(map[visitKey]struct{}))
+	if cloneErr != nil {
+		return err
+	}
+
+	if clonedErr, ok := cloned.Interface().(error); ok {
+		return clonedErr
+	}
+
+	return err
 }
 
 func cloneEvent(event types.Event) types.Event {
@@ -126,26 +216,7 @@ func cloneEvent(event types.Event) types.Event {
 		out.Notification.Result = raw
 	}
 
+	out.Error = cloneError(event.Error)
+
 	return out
-}
-
-func (f *Fake) emitRawEventLocked(desc types.EventDescription, event types.Event) {
-	key := desc.String()
-
-	for _, sub := range f.subscribers {
-		if sub.closed {
-			continue
-		}
-
-		if len(sub.filter) > 0 {
-			if _, ok := sub.filter[key]; !ok {
-				continue
-			}
-		}
-
-		select {
-		case sub.ch <- cloneEvent(event):
-		default:
-		}
-	}
 }

@@ -1,6 +1,7 @@
 package clientfake_test
 
 import (
+	"errors"
 	"io"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -13,7 +14,7 @@ import (
 var _ = Describe("Uploads", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 
@@ -30,6 +31,11 @@ var _ = Describe("Uploads", func() {
 		n, err := writer.Write(payload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(n).To(Equal(len(payload)))
+
+		// File is not published until Close() finalizes the upload.
+		_, err = fake.GetFileInfo(ctx, "/Freebox/uploads/note.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
 		Expect(writer.Close()).To(Succeed())
 
 		_, err = writer.Write([]byte("more"))
@@ -44,14 +50,19 @@ var _ = Describe("Uploads", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(file.Content)).To(Equal(payload))
 
+		// ForceMissing against an existing file returns a WebSocketResponseError conflict.
 		_, _, err = fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
 			Dirname:  types.Base64Path("/Freebox/uploads"),
 			Filename: "note.txt",
 			Size:     1,
 			Force:    types.FileUploadStartActionForceMissing,
 		})
-		Expect(err).To(Equal(client.ErrDestinationConflict))
+		Expect(err).To(HaveOccurred())
+		var wsErr *types.WebSocketResponseError
+		Expect(errors.As(err, &wsErr)).To(BeTrue())
+		Expect(wsErr.ErrorCode).To(Equal("conflict"))
 
+		// Undersized write cancels on Close() and publishes nothing.
 		shortWriter, shortID, err := fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
 			Dirname:  types.Base64Path("/Freebox/uploads"),
 			Filename: "partial.txt",
@@ -84,7 +95,7 @@ var _ = Describe("Uploads", func() {
 			Force:    types.FileUploadStartActionForceOverwrite,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { _ = liveWriter.Close() })
+		DeferCleanup(func(_ SpecContext) { _ = liveWriter.Close() })
 
 		Expect(fake.CancelUploadTask(ctx, inProgID)).To(Succeed())
 		_, err = inProgWriter.Write([]byte("late"))
@@ -108,5 +119,96 @@ var _ = Describe("Uploads", func() {
 		Expect(err).To(Equal(client.ErrTaskNotFound))
 		Expect(fake.CancelUploadTask(ctx, 9999)).To(Equal(client.ErrTaskNotFound))
 		Expect(fake.DeleteUploadTask(ctx, 9999)).To(Equal(client.ErrTaskNotFound))
+	})
+
+	It("rejects competing ForceMissing writers, oversized writes, and unsupported ForceResume", func(ctx SpecContext) {
+		// Two competing ForceMissing writers targeting the same path.
+		w1, id1, err := fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
+			Dirname:  types.Base64Path("/Freebox/uploads"),
+			Filename: "race.txt",
+			Size:     5,
+			Force:    types.FileUploadStartActionForceMissing,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, _, err = fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
+			Dirname:  types.Base64Path("/Freebox/uploads"),
+			Filename: "race.txt",
+			Size:     5,
+			Force:    types.FileUploadStartActionForceMissing,
+		})
+		Expect(err).To(HaveOccurred())
+		var wsErr *types.WebSocketResponseError
+		Expect(errors.As(err, &wsErr)).To(BeTrue())
+		Expect(wsErr.ErrorCode).To(Equal("conflict"))
+
+		_, err = w1.Write([]byte("first"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w1.Close()).To(Succeed())
+
+		t1, err := fake.GetUploadTask(ctx, id1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(t1.Status).To(Equal(types.UploadTaskStatusDone))
+		file, err := fake.GetFile(ctx, "/Freebox/uploads/race.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(file.Content)).To(Equal([]byte("first")))
+
+		// Oversized single write returns io.ErrShortWrite, does not advance Uploaded,
+		// and Close() cancels without publishing a truncated file.
+		overWriter, overID, err := fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
+			Dirname:  types.Base64Path("/Freebox/uploads"),
+			Filename: "oversized.txt",
+			Size:     4,
+			Force:    types.FileUploadStartActionForceOverwrite,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		n, err := overWriter.Write([]byte("123456"))
+		Expect(err).To(Equal(io.ErrShortWrite))
+		Expect(n).To(Equal(0))
+
+		overTask, err := fake.GetUploadTask(ctx, overID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(overTask.Uploaded).To(Equal(int64(0)))
+
+		Expect(overWriter.Close()).To(Succeed())
+
+		overTask, err = fake.GetUploadTask(ctx, overID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(overTask.Status).To(Equal(types.UploadTaskStatusCancelled))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/uploads/oversized.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// Exact write followed by an extra oversized write before Close() also cancels.
+		extraWriter, extraID, err := fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
+			Dirname:  types.Base64Path("/Freebox/uploads"),
+			Filename: "extra.txt",
+			Size:     4,
+			Force:    types.FileUploadStartActionForceOverwrite,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = extraWriter.Write([]byte("1234"))
+		Expect(err).NotTo(HaveOccurred())
+		n, err = extraWriter.Write([]byte("5"))
+		Expect(err).To(Equal(io.ErrShortWrite))
+		Expect(n).To(Equal(0))
+		Expect(extraWriter.Close()).To(Succeed())
+
+		extraTask, err := fake.GetUploadTask(ctx, extraID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(extraTask.Status).To(Equal(types.UploadTaskStatusCancelled))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/uploads/extra.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// ForceResume returns an explicit typed WebSocketResponseError.
+		_, _, err = fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
+			Dirname:  types.Base64Path("/Freebox/uploads"),
+			Filename: "resume.txt",
+			Size:     4,
+			Force:    types.FileUploadStartActionForceResume,
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(errors.As(err, &wsErr)).To(BeTrue())
+		Expect(wsErr.ErrorCode).To(Equal("unsupported"))
 	})
 })

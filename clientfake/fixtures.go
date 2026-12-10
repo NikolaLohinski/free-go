@@ -58,38 +58,75 @@ func (f *Fake) SeedLanInterface(name string, hosts ...types.LanInterfaceHost) {
 }
 
 // SeedDirectory creates a directory and any missing parent directories in the
-// in-memory filesystem.
+// in-memory filesystem. It is a no-op if an ancestor is a regular file, and
+// clears any virtual disk metadata previously registered at dirPath so a path
+// is never both a directory and a virtual disk.
 func (f *Fake) SeedDirectory(dirPath string) {
+	modTime := f.nowUnixUint64()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	key := normalizeFSKey(dirPath)
-	f.ensureParentDirsLocked(key)
+	if err := f.ensureParentDirsAtLocked(key, modTime); err != nil {
+		return
+	}
+
+	delete(f.virtualDisks, key)
+
+	if existing, ok := f.fsEntries[key]; ok && existing.isDir {
+		existing.modTime = modTime
+
+		return
+	}
+
 	f.fsEntries[key] = &fsEntry{
-		isDir:   true,
-		modTime: f.nowUnixUint64(),
+		isDir:      true,
+		modTime:    modTime,
+		generation: f.nextGenLocked(),
 	}
 }
 
 // SeedFile creates or overwrites a file (and any missing parent directories) in
-// the in-memory filesystem.
+// the in-memory filesystem. If filePath currently names a directory, its
+// descendants are removed first so no orphaned entries remain. It is a no-op
+// for the root path "/" or when an ancestor is a regular file.
 func (f *Fake) SeedFile(filePath string, content []byte, contentType string) {
+	modTime := f.nowUnixUint64()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	key := normalizeFSKey(filePath)
-	f.writeFileLocked(key, content, contentType)
+	_ = f.writeFileAtLocked(key, content, contentType, modTime, true)
 }
 
 // SeedVirtualDisk registers a virtual disk entry and ensures a backing file
-// exists at diskPath in the in-memory filesystem.
+// exists at diskPath in the in-memory filesystem. It is a no-op if diskPath is
+// root, names an existing directory, or has a regular-file ancestor.
 func (f *Fake) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
+	modTime := f.nowUnixUint64()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	key := normalizeFSKey(diskPath)
-	if _, exists := f.fsEntries[key]; !exists {
-		f.writeFileLocked(key, []byte("fake-virtual-disk"), "application/octet-stream")
+	if key == "" {
+		return
+	}
+
+	if existing, exists := f.fsEntries[key]; exists {
+		if existing.isDir {
+			return
+		}
+	} else if err := f.writeFileAtLocked(
+		key,
+		[]byte("fake-virtual-disk"),
+		"application/octet-stream",
+		modTime,
+		false,
+	); err != nil {
+		return
 	}
 
 	f.virtualDisks[key] = info
@@ -164,12 +201,18 @@ func (f *Fake) SeedDownloadURLWithHashes(rawURL string, content []byte, hashes m
 	}
 }
 
-// SeedDownloadConfiguration replaces the stored DownloadConfiguration.
+// SeedDownloadConfiguration replaces the stored DownloadConfiguration. Cyclic
+// graphs in BlockList.Sources are ignored without modifying stored state.
 func (f *Fake) SeedDownloadConfiguration(cfg types.DownloadConfiguration) {
+	cloned, err := cloneDownloadConfig(cfg)
+	if err != nil {
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.downloadConfig = cloneDownloadConfig(cfg)
+	f.downloadConfig = cloned
 }
 
 // SeedVirtualMachineInfo replaces the base VirtualMachinesInfo host capacities.

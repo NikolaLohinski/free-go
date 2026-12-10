@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"time"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/clientfake"
@@ -15,7 +17,7 @@ import (
 var _ = Describe("Virtual Disks", func() {
 	var fake *clientfake.Fake
 
-	BeforeEach(func() {
+	BeforeEach(func(_ SpecContext) {
 		fake = clientfake.New()
 	})
 
@@ -48,7 +50,7 @@ var _ = Describe("Virtual Disks", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var ev types.Event
-		Eventually(evCh).Should(Receive(&ev))
+		Eventually(evCh).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&ev))
 		var diskEvent types.VmDiskTask
 		Expect(json.Unmarshal(ev.Notification.Result, &diskEvent)).To(Succeed())
 		Expect(diskEvent.ID).To(Equal(int(createTaskID)))
@@ -87,7 +89,7 @@ var _ = Describe("Virtual Disks", func() {
 			NewSize:  20_000_000,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(evCh).Should(Receive(&ev))
+		Eventually(evCh).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&ev))
 		Expect(json.Unmarshal(ev.Notification.Result, &diskEvent)).To(Succeed())
 		Expect(diskEvent.ID).To(Equal(int(resizeTaskID)))
 		Expect(diskEvent.Type).To(Equal(types.DiskTaskTypeResize))
@@ -111,6 +113,40 @@ var _ = Describe("Virtual Disks", func() {
 		Expect(fake.DeleteVirtualDiskTask(ctx, createTaskID)).To(Succeed())
 		_, err = fake.GetVirtualDiskTask(ctx, createTaskID)
 		Expect(err).To(Equal(client.ErrTaskNotFound))
-		Expect(fake.DeleteVirtualDiskTask(ctx, 9999)).To(Equal(client.ErrTaskNotFound))
+
+		// Mirroring client/virtual_machines_disks.go, DeleteVirtualDiskTask and
+		// ResizeVirtualDisk wrap *client.APIError instead of inventing sentinels.
+		err = fake.DeleteVirtualDiskTask(ctx, 9999)
+		Expect(errors.Is(err, client.ErrTaskNotFound)).To(BeFalse())
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal(types.DiskTaskErrorNotFound))
+
+		_, err = fake.ResizeVirtualDisk(ctx, types.VirtualDisksResizePayload{
+			DiskPath: types.Base64Path("/Freebox/VMs/does-not-exist.qcow2"),
+			NewSize:  8192,
+		})
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeFalse())
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal(types.DiskErrorNotFound))
+	})
+
+	It("rejects resize sizes that would overflow int64 after adding 1KB overhead without mutating state", func(ctx SpecContext) {
+		fake.SeedVirtualDisk("/Freebox/VMs/overflow.raw", types.VirtualDiskInfo{
+			Type:        types.RawDisk,
+			VirtualSize: 4096,
+			ActualSize:  4096,
+		})
+
+		_, err := fake.ResizeVirtualDisk(ctx, types.VirtualDisksResizePayload{
+			DiskPath:    types.Base64Path("/Freebox/VMs/overflow.raw"),
+			NewSize:     math.MaxInt64 - 100,
+			ShrinkAllow: true,
+		})
+		Expect(err).To(Equal(client.ErrVMDiskSizeInvalid))
+
+		info, err := fake.GetVirtualDiskInfo(ctx, "/Freebox/VMs/overflow.raw")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.VirtualSize).To(Equal(int64(4096)))
+		Expect(info.ActualSize).To(Equal(int64(4096)))
 	})
 })

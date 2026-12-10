@@ -18,7 +18,7 @@ func TestClientFake(t *testing.T) {
 	RunSpecs(t, "clientfake")
 }
 
-var _ = BeforeEach(func() {
+var _ = BeforeEach(func(_ SpecContext) {
 	DeferCleanup(func(ctx SpecContext, existing []gleak.Goroutine) {
 		Eventually(gleak.Goroutines).WithContext(ctx).WithTimeout(time.Second).ShouldNot(gleak.HaveLeaked(existing))
 	}, gleak.Goroutines())

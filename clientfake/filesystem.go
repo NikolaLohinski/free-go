@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"iter"
 	"mime"
+	"net/http"
 	goPath "path"
 	"sort"
 	"strings"
@@ -21,8 +23,9 @@ import (
 )
 
 const (
-	fsTaskCompletePercent = 100
-	firstCopySuffixIndex  = 2
+	fsTaskCompletePercent   = 100
+	firstCopySuffixIndex    = 2
+	destinationConflictCode = "destination_conflict"
 )
 
 type fsEntry struct {
@@ -32,6 +35,7 @@ type fsEntry struct {
 	modTime     uint64
 	hidden      bool
 	hashes      map[types.HashType]string
+	generation  uint64
 }
 
 // normalizeFSKey converts any Freebox path (with or without leading/trailing
@@ -118,13 +122,48 @@ func detectContentType(name string) string {
 	return "application/octet-stream"
 }
 
-func (f *Fake) ensureParentDirsLocked(key string) {
+func (f *Fake) hasFileAncestorLocked(key string) bool {
 	parentKey, _ := splitFSKey(key)
 	if parentKey == "" {
-		return
+		return false
 	}
 
-	now := f.nowUnixUint64()
+	parts := strings.Split(parentKey, "/")
+	curr := ""
+
+	for _, part := range parts {
+		if curr == "" {
+			curr = part
+		} else {
+			curr += "/" + part
+		}
+
+		if existing, ok := f.fsEntries[curr]; ok && !existing.isDir {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (f *Fake) ensureParentDirsAtLocked(key string, modTime uint64) error {
+	if _, ok := f.fsEntries[""]; !ok {
+		f.fsEntries[""] = &fsEntry{
+			isDir:      true,
+			modTime:    modTime,
+			generation: f.nextGenLocked(),
+		}
+	}
+
+	parentKey, _ := splitFSKey(key)
+	if parentKey == "" {
+		return nil
+	}
+
+	if f.hasFileAncestorLocked(key) {
+		return fmt.Errorf("parent path of %q is not a directory", key)
+	}
+
 	parts := strings.Split(parentKey, "/")
 	curr := ""
 
@@ -137,15 +176,38 @@ func (f *Fake) ensureParentDirsLocked(key string) {
 
 		if _, ok := f.fsEntries[curr]; !ok {
 			f.fsEntries[curr] = &fsEntry{
-				isDir:   true,
-				modTime: now,
+				isDir:      true,
+				modTime:    modTime,
+				generation: f.nextGenLocked(),
 			}
 		}
 	}
+
+	return nil
 }
 
-func (f *Fake) writeFileLocked(key string, content []byte, contentType string) {
-	f.ensureParentDirsLocked(key)
+func (f *Fake) writeFileAtLocked(
+	key string,
+	content []byte,
+	contentType string,
+	modTime uint64,
+	allowReplaceDir bool,
+) error {
+	if key == "" {
+		return errors.New(`cannot write regular file at root path "/"`)
+	}
+
+	if err := f.ensureParentDirsAtLocked(key, modTime); err != nil {
+		return err
+	}
+
+	if existing, exists := f.fsEntries[key]; exists && existing.isDir {
+		if !allowReplaceDir {
+			return fmt.Errorf("destination %q is a directory", key)
+		}
+
+		f.removePathLocked(key)
+	}
 
 	buf := make([]byte, len(content))
 	copy(buf, content)
@@ -160,8 +222,11 @@ func (f *Fake) writeFileLocked(key string, content []byte, contentType string) {
 		isDir:       false,
 		content:     buf,
 		contentType: contentType,
-		modTime:     f.nowUnixUint64(),
+		modTime:     modTime,
+		generation:  f.nextGenLocked(),
 	}
+
+	return nil
 }
 
 func (f *Fake) removePathLocked(key string) {
@@ -169,9 +234,16 @@ func (f *Fake) removePathLocked(key string) {
 	delete(f.virtualDisks, key)
 
 	prefix := key + "/"
+
 	for existingKey := range f.fsEntries {
-		if strings.HasPrefix(existingKey, prefix) {
+		if key == "" || strings.HasPrefix(existingKey, prefix) {
 			delete(f.fsEntries, existingKey)
+			delete(f.virtualDisks, existingKey)
+		}
+	}
+
+	for existingKey := range f.virtualDisks {
+		if key == "" || strings.HasPrefix(existingKey, prefix) {
 			delete(f.virtualDisks, existingKey)
 		}
 	}
@@ -204,12 +276,13 @@ func cloneFSTask(task types.FileSystemTask) types.FileSystemTask {
 	return out
 }
 
-func cloneFSEntry(entry *fsEntry) *fsEntry {
+func (f *Fake) cloneFSEntryLocked(entry *fsEntry) *fsEntry {
 	copied := &fsEntry{
 		isDir:       entry.isDir,
 		contentType: entry.contentType,
 		modTime:     entry.modTime,
 		hidden:      entry.hidden,
+		generation:  f.nextGenLocked(),
 	}
 	if entry.content != nil {
 		copied.content = make([]byte, len(entry.content))
@@ -243,8 +316,9 @@ func (f *Fake) GetFileInfo(ctx context.Context, rawPath string) (types.FileInfo,
 	return buildFileInfoForRequest(rawPath, entry), nil
 }
 
-// GetFile returns a reader over a copy of the file bytes at path, or
-// client.ErrPathNotFound if it does not exist or is a directory.
+// GetFile returns a reader over a copy of the file bytes at path. Mirroring
+// client/filesystem.go, a missing path or directory returns an HTTP-status
+// error rather than client.ErrPathNotFound.
 func (f *Fake) GetFile(ctx context.Context, rawPath string) (types.File, error) {
 	if err := f.checkError(ctx, "GetFile"); err != nil {
 		return types.File{}, err
@@ -256,8 +330,20 @@ func (f *Fake) GetFile(ctx context.Context, rawPath string) (types.File, error) 
 	key := normalizeFSKey(rawPath)
 	entry, ok := f.fsEntries[key]
 
-	if !ok || entry.isDir {
-		return types.File{}, client.ErrPathNotFound
+	if !ok {
+		return types.File{}, fmt.Errorf(
+			"failed with status '%d': server returned %q",
+			http.StatusNotFound,
+			"path not found",
+		)
+	}
+
+	if entry.isDir {
+		return types.File{}, fmt.Errorf(
+			"failed with status '%d': server returned %q",
+			http.StatusBadRequest,
+			"path is a directory",
+		)
 	}
 
 	buf := make([]byte, len(entry.content))
@@ -319,8 +405,10 @@ func (f *Fake) snapshotDirChildren(dirPath string) ([]types.FileInfo, error) {
 // ListFiles iterates over sorted FileInfo entries for the direct children of
 // dirPath, excluding dirPath itself. The snapshot is taken under a read lock
 // that is released before yielding so callers may safely invoke other Fake
-// methods during iteration. A canceled context, error hook, or missing/non-dir
-// path yields a single error with a zero FileInfo and ends the iteration.
+// methods during iteration. A canceled context (checked before the error hook,
+// after the hook, after snapshotting even for empty directories, and before
+// each yielded entry), error hook, or missing/non-dir path yields a single
+// error with a zero FileInfo and ends the iteration.
 func (f *Fake) ListFiles(ctx context.Context, dirPath string) iter.Seq2[types.FileInfo, error] {
 	return func(yield func(types.FileInfo, error) bool) {
 		if err := ctx.Err(); err != nil {
@@ -335,9 +423,21 @@ func (f *Fake) ListFiles(ctx context.Context, dirPath string) iter.Seq2[types.Fi
 			return
 		}
 
+		if err := ctx.Err(); err != nil {
+			yield(types.FileInfo{}, fmt.Errorf("stopped listing the files at %q: %w", dirPath, err))
+
+			return
+		}
+
 		files, err := f.snapshotDirChildren(dirPath)
 		if err != nil {
 			yield(types.FileInfo{}, err)
+
+			return
+		}
+
+		if err := ctx.Err(); err != nil {
+			yield(types.FileInfo{}, fmt.Errorf("stopped listing the files at %q: %w", dirPath, err))
 
 			return
 		}
@@ -357,49 +457,66 @@ func (f *Fake) ListFiles(ctx context.Context, dirPath string) iter.Seq2[types.Fi
 }
 
 // CreateDirectory creates a directory named name under parent. Returns
-// client.ErrDestinationConflict if the target path already exists, or
-// client.ErrPathNotFound if a non-root parent does not exist or is not a
-// directory.
+// client.ErrDestinationConflict if the target path already exists or if any
+// ancestor is a regular file, or client.ErrPathNotFound if a non-root parent
+// does not exist.
+//
+// Note: whether a real Freebox rejects regular-file destination ancestors
+// synchronously vs asynchronously is unverified against a real device; the fake
+// mirrors client/filesystem.go's destination_conflict mapping synchronously.
 func (f *Fake) CreateDirectory(ctx context.Context, parent, name string) (string, error) {
 	if err := f.checkError(ctx, "CreateDirectory"); err != nil {
 		return "", err
 	}
 
+	modTime := f.nowUnixUint64()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	parentKey := normalizeFSKey(parent)
-	if parentKey != "" {
-		parentEntry, ok := f.fsEntries[parentKey]
-		if !ok || !parentEntry.isDir {
+	targetKey := joinFSKey(parent, name)
+	if f.hasFileAncestorLocked(targetKey) {
+		return "", client.ErrDestinationConflict
+	}
+
+	targetParentKey, _ := splitFSKey(targetKey)
+	if targetParentKey != "" {
+		parentEntry, ok := f.fsEntries[targetParentKey]
+		if !ok {
 			return "", client.ErrPathNotFound
+		}
+
+		if !parentEntry.isDir {
+			return "", client.ErrDestinationConflict
 		}
 	}
 
-	targetKey := joinFSKey(parent, name)
 	if _, exists := f.fsEntries[targetKey]; exists {
 		return "", client.ErrDestinationConflict
 	}
 
 	f.fsEntries[targetKey] = &fsEntry{
-		isDir:   true,
-		modTime: f.nowUnixUint64(),
+		isDir:      true,
+		modTime:    modTime,
+		generation: f.nextGenLocked(),
 	}
 
 	return goPath.Join(parent, name), nil
 }
 
-// RemoveFiles removes all specified files and directory subtrees and records a
-// completed FileSystemTask.
+// RemoveFiles removes all specified files and directory subtrees (including
+// "/") and records a completed FileSystemTask.
 func (f *Fake) RemoveFiles(ctx context.Context, paths []string) (types.FileSystemTask, error) {
 	if err := f.checkError(ctx, "RemoveFiles"); err != nil {
 		return types.FileSystemTask{}, err
 	}
 
+	now := f.nowUnix()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	task := f.newFSTaskLocked(paths, "")
+	task := f.newFSTaskAtLocked(paths, "", now)
 	task.Type = types.FileTaskTypeRemove
 	task.NumberFiles = int64(len(paths))
 
@@ -423,7 +540,14 @@ func (f *Fake) RemoveFiles(ctx context.Context, paths []string) (types.FileSyste
 }
 
 // MoveFiles moves files or directory subtrees from sources to destination,
-// applying mode on conflicts and recording a FileSystemTask.
+// applying mode on conflicts and recording a FileSystemTask. Mirroring
+// client/filesystem.go, destination conflicts (existing destination with empty
+// mode, or a regular-file destination ancestor) return
+// client.ErrDestinationConflict synchronously without mutating sources.
+// Unrecognized modes are rejected with a wrapped *client.APIError.
+//
+// Note: sync-vs-async rejection for regular-file destination ancestors is
+// unverified against a real Freebox device.
 func (f *Fake) MoveFiles(
 	ctx context.Context,
 	sources []string,
@@ -434,11 +558,20 @@ func (f *Fake) MoveFiles(
 		return types.FileSystemTask{}, err
 	}
 
-	return f.transferFiles(sources, destination, string(mode), true), nil
+	return f.transferFiles(sources, destination, string(mode), true)
 }
 
 // CopyFiles copies files or directory subtrees from sources to destination,
-// applying mode on conflicts and recording a FileSystemTask.
+// applying mode on conflicts and recording a FileSystemTask. Mirroring
+// client/filesystem.go (which does not map destination_conflict on fs/cp/ to
+// client.ErrDestinationConflict), destination conflicts (existing destination
+// with empty mode, or a regular-file destination ancestor) return a wrapped
+// *client.APIError with Code "destination_conflict" synchronously without
+// mutating sources. Unrecognized modes are rejected with a wrapped
+// *client.APIError.
+//
+// Note: sync-vs-async rejection for regular-file destination ancestors is
+// unverified against a real Freebox device.
 func (f *Fake) CopyFiles(
 	ctx context.Context,
 	sources []string,
@@ -449,11 +582,10 @@ func (f *Fake) CopyFiles(
 		return types.FileSystemTask{}, err
 	}
 
-	return f.transferFiles(sources, destination, string(mode), false), nil
+	return f.transferFiles(sources, destination, string(mode), false)
 }
 
-func (f *Fake) newFSTaskLocked(sources []string, destination string) types.FileSystemTask {
-	now := f.nowUnix()
+func (f *Fake) newFSTaskAtLocked(sources []string, destination string, now int64) types.FileSystemTask {
 	f.nextFSTaskID++
 
 	return types.FileSystemTask{
@@ -477,11 +609,152 @@ func (f *Fake) failFSTaskLocked(task types.FileSystemTask) types.FileSystemTask 
 	return cloneFSTask(task)
 }
 
-func (f *Fake) transferFiles(sources []string, destination, mode string, move bool) types.FileSystemTask {
+func isValidTransferMode(mode string) bool {
+	switch mode {
+	case "",
+		string(types.FileCopyModeOverwrite),
+		string(types.FileCopyModeSkip),
+		string(types.FileCopyModeBoth),
+		string(types.FileCopyModeRecent):
+		return true
+	default:
+		return false
+	}
+}
+
+func transferConflictError(move bool, message string) error {
+	if move {
+		return client.ErrDestinationConflict
+	}
+
+	return fmt.Errorf("failed to POST to fs/cp/ endpoint: %w", &client.APIError{
+		Code:    destinationConflictCode,
+		Message: message,
+	})
+}
+
+func invalidTransferModeError(move bool, mode string) error {
+	endpoint := "fs/cp/"
+	if move {
+		endpoint = "fs/mv/"
+	}
+
+	return fmt.Errorf("failed to POST to %s endpoint: %w", endpoint, &client.APIError{
+		Code:    "invalid_arg",
+		Message: fmt.Sprintf("unsupported transfer mode %q", mode),
+	})
+}
+
+type plannedTransfer struct {
+	srcKey    string
+	dstKey    string
+	skip      bool
+	overwrite bool
+}
+
+func (f *Fake) planTransfersLocked(
+	sources []string,
+	rawDstKey, mode string,
+	move bool,
+	task *types.FileSystemTask,
+) ([]plannedTransfer, error) {
+	planned := make([]plannedTransfer, 0, len(sources))
+	multiSource := len(sources) > 1
+
+	for _, src := range sources {
+		srcKey := normalizeFSKey(src)
+		srcEntry, ok := f.fsEntries[srcKey]
+
+		if !ok {
+			task.Error = types.FileTaskErrorFileNotFound
+
+			return nil, nil
+		}
+
+		dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, multiSource)
+		if srcKey == dstKey {
+			task.Error = types.FileTaskErrorSameFile
+
+			return nil, nil
+		}
+
+		if isNestedTransfer(srcKey, dstKey) {
+			task.Error = types.FileTaskErrorCopyIntoItself
+
+			return nil, nil
+		}
+
+		if f.hasFileAncestorLocked(dstKey) {
+			return nil, transferConflictError(move, "destination ancestor is not a directory")
+		}
+
+		step, err := f.planConflictLocked(srcKey, srcEntry, dstKey, mode, move)
+		if err != nil {
+			return nil, err
+		}
+
+		planned = append(planned, step)
+	}
+
+	return planned, nil
+}
+
+func (f *Fake) planConflictLocked(
+	srcKey string,
+	srcEntry *fsEntry,
+	dstKey, mode string,
+	move bool,
+) (plannedTransfer, error) {
+	existing, exists := f.fsEntries[dstKey]
+	if !exists {
+		return plannedTransfer{srcKey: srcKey, dstKey: dstKey}, nil
+	}
+
+	switch mode {
+	case string(types.FileCopyModeSkip):
+		return plannedTransfer{srcKey: srcKey, dstKey: dstKey, skip: true}, nil
+	case string(types.FileCopyModeRecent):
+		if srcEntry.modTime <= existing.modTime {
+			return plannedTransfer{srcKey: srcKey, dstKey: dstKey, skip: true}, nil
+		}
+
+		return plannedTransfer{srcKey: srcKey, dstKey: dstKey, overwrite: true}, nil
+	case string(types.FileCopyModeBoth):
+		return plannedTransfer{srcKey: srcKey, dstKey: f.nextUniqueKeyLocked(dstKey)}, nil
+	case string(types.FileCopyModeOverwrite):
+		return plannedTransfer{srcKey: srcKey, dstKey: dstKey, overwrite: true}, nil
+	default:
+		return plannedTransfer{}, transferConflictError(move, "file or folder already exists")
+	}
+}
+
+func (f *Fake) transferFiles(
+	sources []string,
+	destination, mode string,
+	move bool,
+) (types.FileSystemTask, error) {
+	if !isValidTransferMode(mode) {
+		return types.FileSystemTask{}, invalidTransferModeError(move, mode)
+	}
+
+	nowTime := f.now()
+	nowUnix := nowTime.Unix()
+	modTime := unixUint64(nowTime)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	task := f.newFSTaskLocked(sources, destination)
+	rawDstKey := normalizeFSKey(destination)
+
+	var taskDraft types.FileSystemTask
+	taskDraft.Error = types.FileTaskErrorNone
+
+	planned, syncErr := f.planTransfersLocked(sources, rawDstKey, mode, move, &taskDraft)
+	if syncErr != nil {
+		return types.FileSystemTask{}, syncErr
+	}
+
+	task := f.newFSTaskAtLocked(sources, destination, nowUnix)
 	task.Type = types.FileTaskTypeCopy
 
 	if move {
@@ -490,11 +763,24 @@ func (f *Fake) transferFiles(sources []string, destination, mode string, move bo
 
 	task.NumberFiles = int64(len(sources))
 
-	rawDstKey := normalizeFSKey(destination)
+	if taskDraft.Error != types.FileTaskErrorNone {
+		task.Error = taskDraft.Error
 
-	for _, src := range sources {
-		if !f.transferSingleLocked(&task, src, rawDstKey, mode, move, len(sources) > 1) {
-			return f.failFSTaskLocked(task)
+		return f.failFSTaskLocked(task), nil
+	}
+
+	for _, step := range planned {
+		if !step.skip {
+			if step.overwrite {
+				f.removePathLocked(step.dstKey)
+			}
+
+			_ = f.ensureParentDirsAtLocked(step.dstKey, modTime)
+			f.copySubtreeLocked(step.srcKey, step.dstKey)
+
+			if move {
+				f.removePathLocked(step.srcKey)
+			}
 		}
 
 		task.NumberFilesDone++
@@ -502,49 +788,7 @@ func (f *Fake) transferFiles(sources []string, destination, mode string, move bo
 
 	f.fsTasks[task.ID] = task
 
-	return cloneFSTask(task)
-}
-
-func (f *Fake) transferSingleLocked(
-	task *types.FileSystemTask,
-	src, rawDstKey, mode string,
-	move, multiSource bool,
-) bool {
-	srcKey := normalizeFSKey(src)
-	srcEntry, ok := f.fsEntries[srcKey]
-
-	if !ok {
-		task.Error = types.FileTaskErrorFileNotFound
-
-		return false
-	}
-
-	dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, multiSource)
-	if srcKey == dstKey {
-		task.Error = types.FileTaskErrorSameFile
-
-		return false
-	}
-
-	if isNestedTransfer(srcKey, dstKey) {
-		task.Error = types.FileTaskErrorCopyIntoItself
-
-		return false
-	}
-
-	dstKey, skip := f.resolveTransferConflictLocked(srcEntry, dstKey, mode)
-	if skip {
-		return true
-	}
-
-	f.ensureParentDirsLocked(dstKey)
-	f.copySubtreeLocked(srcKey, dstKey)
-
-	if move {
-		f.removePathLocked(srcKey)
-	}
-
-	return true
+	return cloneFSTask(task), nil
 }
 
 func (f *Fake) resolveTransferDestLocked(
@@ -574,37 +818,9 @@ func isNestedTransfer(srcKey, dstKey string) bool {
 		strings.HasPrefix(srcKey, dstKey+"/")
 }
 
-func (f *Fake) resolveTransferConflictLocked(
-	srcEntry *fsEntry,
-	dstKey, mode string,
-) (resolvedKey string, skip bool) {
-	existing, exists := f.fsEntries[dstKey]
-	if !exists {
-		return dstKey, false
-	}
-
-	switch mode {
-	case string(types.FileCopyModeSkip):
-		return dstKey, true
-	case string(types.FileCopyModeRecent):
-		if srcEntry.modTime <= existing.modTime {
-			return dstKey, true
-		}
-
-		f.removePathLocked(dstKey)
-	case string(types.FileCopyModeBoth):
-		return f.nextUniqueKeyLocked(dstKey), false
-	default:
-		// Overwrite mode (or empty default).
-		f.removePathLocked(dstKey)
-	}
-
-	return dstKey, false
-}
-
 func (f *Fake) copySubtreeLocked(srcKey, dstKey string) {
 	srcEntry := f.fsEntries[srcKey]
-	f.fsEntries[dstKey] = cloneFSEntry(srcEntry)
+	f.fsEntries[dstKey] = f.cloneFSEntryLocked(srcEntry)
 
 	if disk, ok := f.virtualDisks[srcKey]; ok {
 		f.virtualDisks[dstKey] = disk
@@ -627,7 +843,7 @@ func (f *Fake) copySubtreeLocked(srcKey, dstKey string) {
 	for _, childKey := range childKeys {
 		rel := strings.TrimPrefix(childKey, prefix)
 		newKey := dstKey + "/" + rel
-		f.fsEntries[newKey] = cloneFSEntry(f.fsEntries[childKey])
+		f.fsEntries[newKey] = f.cloneFSEntryLocked(f.fsEntries[childKey])
 
 		if disk, ok := f.virtualDisks[childKey]; ok {
 			f.virtualDisks[newKey] = disk
@@ -659,10 +875,12 @@ func (f *Fake) AddHashFileTask(ctx context.Context, payload types.HashPayload) (
 		return types.FileSystemTask{}, err
 	}
 
+	now := f.nowUnix()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	task := f.newFSTaskLocked([]string{string(payload.Path)}, "")
+	task := f.newFSTaskAtLocked([]string{string(payload.Path)}, "", now)
 	task.Type = types.FileTaskTypeHash
 
 	key := normalizeFSKey(string(payload.Path))
@@ -719,15 +937,26 @@ func (f *Fake) GetHashResult(ctx context.Context, identifier int64) (string, err
 
 // ExtractFile extracts an archive file from payload.Src into payload.Dst and
 // records a FileSystemTask.
+//
+// In client/filesystem.go (ExtractFile), the real client does not map any
+// sentinel errors on fs/extract/ and returns the created FileSystemTask (with
+// task-level error codes on failure). Extracting an extensionless archive onto
+// its own source path fails the task with FileTaskErrorSameFile without
+// overwriting or deleting the source. Note: sync-vs-async rejection for
+// regular-file destination ancestors is unverified against a real device.
 func (f *Fake) ExtractFile(ctx context.Context, payload types.ExtractFilePayload) (types.FileSystemTask, error) {
 	if err := f.checkError(ctx, "ExtractFile"); err != nil {
 		return types.FileSystemTask{}, err
 	}
 
+	nowTime := f.now()
+	nowUnix := nowTime.Unix()
+	modTime := unixUint64(nowTime)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	task := f.newFSTaskLocked([]string{string(payload.Src)}, string(payload.Dst))
+	task := f.newFSTaskAtLocked([]string{string(payload.Src)}, string(payload.Dst), nowUnix)
 	task.Type = types.FileTaskTypeExtract
 
 	srcKey := normalizeFSKey(string(payload.Src))
@@ -740,7 +969,7 @@ func (f *Fake) ExtractFile(ctx context.Context, payload types.ExtractFilePayload
 	}
 
 	dstDirKey := normalizeFSKey(string(payload.Dst))
-	if !f.prepareExtractDestLocked(dstDirKey) {
+	if !f.canPrepareExtractDestLocked(dstDirKey) {
 		task.Error = types.FileTaskErrorDestIsNotDir
 
 		return f.failFSTaskLocked(task), nil
@@ -749,13 +978,17 @@ func (f *Fake) ExtractFile(ctx context.Context, payload types.ExtractFilePayload
 	outName := extractedFileName(srcKey)
 	outKey := joinFSKey(dstDirKey, outName)
 
-	if _, exists := f.fsEntries[outKey]; exists && !payload.Overwrite {
-		task.Error = types.FileTaskErrorFileExists
-
+	if !f.validateExtractTargetLocked(srcKey, outKey, payload.Overwrite, &task) {
 		return f.failFSTaskLocked(task), nil
 	}
 
-	f.writeFileLocked(outKey, srcEntry.content, detectContentType(outName))
+	f.prepareExtractDestLocked(dstDirKey, modTime)
+
+	if err := f.writeFileAtLocked(outKey, srcEntry.content, detectContentType(outName), modTime, false); err != nil {
+		task.Error = types.FileTaskErrorDestIsNotDir
+
+		return f.failFSTaskLocked(task), nil
+	}
 
 	if payload.DeleteArchive {
 		f.removePathLocked(srcKey)
@@ -770,7 +1003,38 @@ func (f *Fake) ExtractFile(ctx context.Context, payload types.ExtractFilePayload
 	return cloneFSTask(task), nil
 }
 
-func (f *Fake) prepareExtractDestLocked(dstDirKey string) bool {
+func (f *Fake) validateExtractTargetLocked(
+	srcKey, outKey string,
+	overwrite bool,
+	task *types.FileSystemTask,
+) bool {
+	if outKey == srcKey {
+		task.Error = types.FileTaskErrorSameFile
+
+		return false
+	}
+
+	existing, exists := f.fsEntries[outKey]
+	if !exists {
+		return true
+	}
+
+	if existing.isDir {
+		task.Error = types.FileTaskErrorOverwriteFailed
+
+		return false
+	}
+
+	if !overwrite {
+		task.Error = types.FileTaskErrorFileExists
+
+		return false
+	}
+
+	return true
+}
+
+func (f *Fake) canPrepareExtractDestLocked(dstDirKey string) bool {
 	if dstDirKey == "" {
 		return true
 	}
@@ -779,16 +1043,23 @@ func (f *Fake) prepareExtractDestLocked(dstDirKey string) bool {
 		return false
 	}
 
-	f.ensureParentDirsLocked(dstDirKey)
+	return !f.hasFileAncestorLocked(dstDirKey)
+}
+
+func (f *Fake) prepareExtractDestLocked(dstDirKey string, modTime uint64) {
+	if dstDirKey == "" {
+		return
+	}
+
+	_ = f.ensureParentDirsAtLocked(dstDirKey, modTime)
 
 	if _, exists := f.fsEntries[dstDirKey]; !exists {
 		f.fsEntries[dstDirKey] = &fsEntry{
-			isDir:   true,
-			modTime: f.nowUnixUint64(),
+			isDir:      true,
+			modTime:    modTime,
+			generation: f.nextGenLocked(),
 		}
 	}
-
-	return true
 }
 
 func extractedFileName(srcKey string) string {
@@ -874,7 +1145,7 @@ func (f *Fake) UpdateFileSystemTask(
 }
 
 // DeleteFileSystemTask removes a filesystem task and any associated hash
-// result, or returns client.ErrTaskNotFound if the task does not exist.
+// result, or returns client.ErrTaskNotFound if it does not exist.
 func (f *Fake) DeleteFileSystemTask(ctx context.Context, identifier int64) error {
 	if err := f.checkError(ctx, "DeleteFileSystemTask"); err != nil {
 		return err

@@ -3,6 +3,7 @@ package clientfake
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
@@ -59,7 +60,7 @@ func (f *Fake) GetVirtualDiskTask(ctx context.Context, identifier int64) (types.
 	return task, nil
 }
 
-func (f *Fake) recordDiskTaskLocked(isResize bool) int64 {
+func (f *Fake) recordDiskTaskLocked(isResize bool) (int64, []*eventSubscriber, types.Event, bool) {
 	f.nextDiskTaskID++
 	taskID := f.nextDiskTaskID
 
@@ -75,16 +76,44 @@ func (f *Fake) recordDiskTaskLocked(isResize bool) int64 {
 		Error: false,
 	}
 
-	f.emitEventLocked(types.EventDescription{
+	desc := types.EventDescription{
 		Source: types.EventSourceVMDisk,
 		Name:   types.EventDiskTaskDone,
-	}, types.VmDiskTask{
+	}
+
+	targets := f.matchingSubscribersLocked(desc)
+	event, built := buildNotificationEvent(desc, types.VmDiskTask{
 		ID:   int(taskID),
 		Type: taskType,
 		Done: true,
 	})
 
-	return taskID
+	return taskID, targets, event, built
+}
+
+func (f *Fake) validateCreateDiskPathLocked(key string) error {
+	if key == "" {
+		return &client.APIError{
+			Code:    string(types.DiskTaskErrorInternal),
+			Message: "empty disk path",
+		}
+	}
+
+	if _, exists := f.fsEntries[key]; exists {
+		return &client.APIError{
+			Code:    string(types.DiskTaskErrorExists),
+			Message: "disk already exists",
+		}
+	}
+
+	if _, exists := f.virtualDisks[key]; exists {
+		return &client.APIError{
+			Code:    string(types.DiskTaskErrorExists),
+			Message: "disk already exists",
+		}
+	}
+
+	return nil
 }
 
 // CreateVirtualDisk creates a new virtual disk file and metadata entry, records
@@ -98,29 +127,15 @@ func (f *Fake) CreateVirtualDisk(ctx context.Context, payload types.VirtualDisks
 		return 0, client.ErrVMDiskSizeInvalid
 	}
 
+	now := f.nowUnixUint64()
+
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	key := normalizeFSKey(string(payload.DiskPath))
-	if key == "" {
-		return 0, &client.APIError{
-			Code:    string(types.DiskTaskErrorInternal),
-			Message: "empty disk path",
-		}
-	}
+	if err := f.validateCreateDiskPathLocked(key); err != nil {
+		f.mu.Unlock()
 
-	if _, exists := f.fsEntries[key]; exists {
-		return 0, &client.APIError{
-			Code:    string(types.DiskTaskErrorExists),
-			Message: "disk already exists",
-		}
-	}
-
-	if _, exists := f.virtualDisks[key]; exists {
-		return 0, &client.APIError{
-			Code:    string(types.DiskTaskErrorExists),
-			Message: "disk already exists",
-		}
+		return 0, err
 	}
 
 	diskType := payload.DiskType
@@ -133,40 +148,64 @@ func (f *Fake) CreateVirtualDisk(ctx context.Context, payload types.VirtualDisks
 		actualSize = payload.Size
 	}
 
-	f.writeFileLocked(key, []byte("fake-virtual-disk"), "application/octet-stream")
+	if err := f.writeFileAtLocked(key, []byte("fake-virtual-disk"), "application/octet-stream", now, false); err != nil {
+		f.mu.Unlock()
+
+		return 0, fmt.Errorf("failed to POST vm/disk/create/ endpoint: %w", &client.APIError{
+			Code:    string(types.DiskTaskErrorInternal),
+			Message: err.Error(),
+		})
+	}
+
 	f.virtualDisks[key] = types.VirtualDiskInfo{
 		Type:        diskType,
 		ActualSize:  actualSize,
 		VirtualSize: payload.Size,
 	}
 
-	return f.recordDiskTaskLocked(false), nil
+	taskID, targets, event, built := f.recordDiskTaskLocked(false)
+
+	f.mu.Unlock()
+
+	if built {
+		deliverEvent(targets, event)
+	}
+
+	return taskID, nil
 }
 
 // ResizeVirtualDisk resizes an existing virtual disk, adding the 1KB overhead
 // exhibited by the Freebox API (VirtualSize = payload.NewSize + 1024), records
 // a completed VirtualMachineDiskTask, and emits a vm/disk_task_done event.
+// Negative sizes or sizes that would overflow int64 after adding the 1KB
+// overhead return client.ErrVMDiskSizeInvalid without mutating state.
 func (f *Fake) ResizeVirtualDisk(ctx context.Context, payload types.VirtualDisksResizePayload) (int64, error) {
 	if err := f.checkError(ctx, "ResizeVirtualDisk"); err != nil {
 		return 0, err
 	}
 
-	if payload.NewSize < 0 {
+	if payload.NewSize < 0 || payload.NewSize > math.MaxInt64-freeboxResizeOverheadBytes {
 		return 0, client.ErrVMDiskSizeInvalid
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	key := normalizeFSKey(string(payload.DiskPath))
 	disk, ok := f.virtualDisks[key]
 
 	if !ok {
-		return 0, client.ErrPathNotFound
+		f.mu.Unlock()
+
+		return 0, fmt.Errorf("failed to POST vm/disk/resize/ endpoint: %w", &client.APIError{
+			Code:    types.DiskErrorNotFound,
+			Message: "file not found",
+		})
 	}
 
 	newVirtualSize := payload.NewSize + freeboxResizeOverheadBytes
 	if !payload.ShrinkAllow && newVirtualSize < disk.VirtualSize {
+		f.mu.Unlock()
+
 		return 0, &client.APIError{
 			Code:    string(types.DiskTaskErrorTooSmall),
 			Message: "shrinking disk requires shrink_allow",
@@ -180,11 +219,20 @@ func (f *Fake) ResizeVirtualDisk(ctx context.Context, payload types.VirtualDisks
 
 	f.virtualDisks[key] = disk
 
-	return f.recordDiskTaskLocked(true), nil
+	taskID, targets, event, built := f.recordDiskTaskLocked(true)
+
+	f.mu.Unlock()
+
+	if built {
+		deliverEvent(targets, event)
+	}
+
+	return taskID, nil
 }
 
-// DeleteVirtualDiskTask removes a virtual disk task, or returns
-// client.ErrTaskNotFound if it does not exist.
+// DeleteVirtualDiskTask removes a virtual disk task. Mirroring the real client,
+// deleting a non-existent task returns an error wrapping *client.APIError with
+// Code == types.DiskTaskErrorNotFound.
 func (f *Fake) DeleteVirtualDiskTask(ctx context.Context, identifier int64) error {
 	if err := f.checkError(ctx, "DeleteVirtualDiskTask"); err != nil {
 		return err
@@ -194,7 +242,10 @@ func (f *Fake) DeleteVirtualDiskTask(ctx context.Context, identifier int64) erro
 	defer f.mu.Unlock()
 
 	if _, ok := f.virtualDiskTasks[identifier]; !ok {
-		return client.ErrTaskNotFound
+		return fmt.Errorf("failed to DELETE vm/disk/task/%d endpoint: %w", identifier, &client.APIError{
+			Code:    types.DiskTaskErrorNotFound,
+			Message: "task not found",
+		})
 	}
 
 	delete(f.virtualDiskTasks, identifier)
