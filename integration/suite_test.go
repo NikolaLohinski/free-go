@@ -3,7 +3,6 @@
 package integration_test
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -74,7 +73,7 @@ func MustReturn[T interface{}](r T, err error) T {
 	return r
 }
 
-func newAuthenticatedClient(ctx context.Context) (client.Client, types.Permissions) {
+func newAuthenticatedClient(ctx SpecContext) (client.Client, types.Permissions) {
 	GinkgoHelper()
 
 	fbClient, err := client.New(endpoint, version)
@@ -85,7 +84,7 @@ func newAuthenticatedClient(ctx context.Context) (client.Client, types.Permissio
 	permissions, err := fbClient.Login(ctx)
 	Expect(err).ToNot(HaveOccurred())
 
-	DeferCleanup(func(cleanupCtx context.Context) {
+	DeferCleanup(func(cleanupCtx SpecContext) {
 		Expect(fbClient.Logout(cleanupCtx)).To(Succeed())
 	})
 
