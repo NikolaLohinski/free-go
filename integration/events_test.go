@@ -58,9 +58,10 @@ var _ = ginkgo.Describe("events websocket scenarios", ginkgo.Label("read-only"),
 	ginkgo.Context("subscribing to event notifications", func() {
 		ginkgo.It("should subscribe and close the channel cleanly when canceled", func(ctx ginkgo.SpecContext) {
 			const (
-				listenTimeout     = 10 * time.Second
-				openCheckDuration = 100 * time.Millisecond
-				closeTimeout      = 5 * time.Second
+				listenTimeout           = 10 * time.Second
+				lateRegistrationTimeout = 5 * time.Second
+				openCheckDuration       = 100 * time.Millisecond
+				closeTimeout            = 5 * time.Second
 			)
 
 			type listenResult struct {
@@ -71,7 +72,10 @@ var _ = ginkgo.Describe("events websocket scenarios", ginkgo.Label("read-only"),
 			listenCtx, cancel := context.WithCancel(ctx)
 			listenCh := make(chan listenResult, 1)
 
-			var stream chan types.Event
+			var (
+				listenReceived bool
+				stream         chan types.Event
+			)
 
 			// Registered after BeforeEach cleanups so LIFO executes it FIRST,
 			// ensuring listenCtx is canceled and any stream (including a late
@@ -80,12 +84,13 @@ var _ = ginkgo.Describe("events websocket scenarios", ginkgo.Label("read-only"),
 				cancel()
 
 				cleanupStream := stream
-				if cleanupStream == nil {
-					select {
-					case lateRes := <-listenCh:
-						cleanupStream = lateRes.stream
-					default:
-					}
+				if !listenReceived {
+					var lateRes listenResult
+					gomega.Eventually(listenCh).
+						WithContext(cleanupCtx).
+						WithTimeout(lateRegistrationTimeout).
+						Should(gomega.Receive(&lateRes), "waiting for ListenEvents goroutine to finish during cleanup")
+					cleanupStream = lateRes.stream
 				}
 
 				if cleanupStream == nil {
@@ -125,6 +130,7 @@ var _ = ginkgo.Describe("events websocket scenarios", ginkgo.Label("read-only"),
 				WithContext(ctx).
 				WithTimeout(listenTimeout).
 				Should(gomega.Receive(&res))
+			listenReceived = true
 			stream = res.stream
 			gomega.Expect(res.err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(stream).ToNot(gomega.BeNil())
