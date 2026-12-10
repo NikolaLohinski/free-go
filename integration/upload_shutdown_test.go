@@ -37,7 +37,7 @@ func TestUploadShutdownRunsOnce(t *testing.T) {
 	writer := &blockingWriter{release: make(chan struct{})}
 	shutdown := onceShutdown(writer, writer.Close)
 
-	canceledCtx, cancel := context.WithCancel(context.Background())
+	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	if err := shutdown(canceledCtx); !errors.Is(err, context.Canceled) {
@@ -45,7 +45,7 @@ func TestUploadShutdownRunsOnce(t *testing.T) {
 	}
 
 	// The first shutdown is still blocked in the writer's close.
-	if err := shutdown(context.Background()); err != nil {
+	if err := shutdown(t.Context()); err != nil {
 		t.Fatalf("the repeated shutdown returned %v, want nothing", err)
 	}
 
