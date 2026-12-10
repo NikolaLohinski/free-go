@@ -373,8 +373,10 @@ var _ = Describe("events listener lifecycle", func() {
 		const (
 			// streamTimeout bounds every wait of this spec.
 			streamTimeout = 5 * time.Second
-			// unread exceeds the stream buffer, so the listener blocks on it.
-			unread = 12
+			// streamBuffer is the buffer ListenEvents allocates for the stream.
+			streamBuffer = 10
+			// unread exceeds it, so the listener itself blocks on the stream.
+			unread = streamBuffer + 2
 		)
 		It("should keep the listener and its socket open until the stream is drained", SpecTimeout(4*streamTimeout), func(ctx SpecContext) {
 			listenCtx, cancel := context.WithCancel(ctx)
@@ -418,32 +420,44 @@ var _ = Describe("events listener lifecycle", func() {
 			stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{{Source: "foo", Name: "bar"}})
 			Expect(err).To(BeNil())
 
-			// Nothing is drained: the buffer fills up and the listener stops
-			// reading the socket, but neither is released on its own.
+			// Nobody drains the stream: the listener fills the buffer and then
+			// blocks on it, without releasing the socket.
+			Eventually(func() int { return len(stream) }, streamTimeout).Should(Equal(streamBuffer), "waiting for the stream buffer to fill")
 			Consistently(socketClosed, 100*time.Millisecond).ShouldNot(Receive())
 
-			// Draining the stream to its end releases both.
+			// Canceling while the buffer is full releases nothing either: the
+			// listener is still blocked on the stream nobody drains.
 			cancel()
+			Consistently(socketClosed, 100*time.Millisecond).ShouldNot(Receive())
 
-			drained, closed := 0, false
+			// Only draining the stream to its end releases the socket.
+			notifications, closed := 0, false
 			deadline := time.After(streamTimeout)
 			for !closed {
 				select {
-				case _, open := <-stream:
+				case event, open := <-stream:
 					if !open {
 						closed = true
 
 						continue
 					}
-
-					drained++
+					// A cancellation error is not a notification.
+					if event.Error == nil {
+						notifications++
+					}
 				case <-deadline:
 					Fail(fmt.Sprintf("the stream did not close within %s of draining it", streamTimeout))
 				}
 			}
 
-			Expect(drained).To(BeNumerically(">=", unread))
-			Eventually(socketClosed, streamTimeout).Should(Receive())
+			Expect(notifications).To(BeNumerically(">", 0))
+
+			// The close the peer sees is the client's, not its own deadline.
+			var readErr error
+			Eventually(socketClosed, streamTimeout).Should(Receive(&readErr))
+			var netErr net.Error
+			Expect(errors.As(readErr, &netErr) && netErr.Timeout()).To(BeFalse(), "the server should see the client close the connection, not its read deadline: %v", readErr)
+			Expect(readErr).To(HaveOccurred())
 		})
 	})
 	Context("when the context is canceled while the registration write is blocked", func() {
