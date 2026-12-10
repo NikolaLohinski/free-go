@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"strings"
@@ -24,6 +25,11 @@ import (
 const (
 	taskTimeout      = 60 * time.Second
 	taskPollInterval = 500 * time.Millisecond
+
+	// uploadIOTimeout bounds a chunk write and a graceful upload shutdown: both
+	// wait for a Freebox reply without watching any context, so a stalled reply
+	// would otherwise hang the spec.
+	uploadIOTimeout = 30 * time.Second
 )
 
 // envOptIn reports whether the given environment variable is set to "true".
@@ -189,20 +195,91 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 	}
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		if !closed {
-			// The upload may already be canceled server-side; only the
-			// websocket teardown matters here.
-			_ = writer.Close()
-		}
+		// Deferred so the task is deleted even when the shutdown below stalls
+		// or fails.
+		defer deleteUploadTask(cleanupCtx, fbClient, identifier)
 
-		err := fbClient.DeleteUploadTask(cleanupCtx, identifier)
-		if errors.Is(err, client.ErrTaskNotFound) {
+		if closed {
 			return
 		}
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d", identifier))
+
+		// The upload may already be canceled server-side; only the
+		// websocket teardown matters here.
+		_ = closeUpload(cleanupCtx, writer, writer.Close)
 	})
 
 	return writer, closeWriter, identifier
+}
+
+// deleteUploadTask deletes an upload task; a task the Freebox finalized by
+// itself or the spec already deleted is not an error.
+func deleteUploadTask(ctx context.Context, fbClient client.Client, identifier int64) {
+	ginkgo.GinkgoHelper()
+
+	err := fbClient.DeleteUploadTask(ctx, identifier)
+	if errors.Is(err, client.ErrTaskNotFound) {
+		return
+	}
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d", identifier))
+}
+
+// awaitUploadIO runs a blocking operation of an upload writer and gives up once
+// ctx is done or uploadIOTimeout elapses. The writer waits for a Freebox reply
+// without watching any context, so its connection is closed to interrupt it,
+// which is the only way back to the caller.
+func awaitUploadIO(ctx context.Context, writer io.Writer, blocking func() error) error {
+	ginkgo.GinkgoHelper()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- blocking()
+	}()
+
+	boundedCtx, cancel := context.WithTimeout(ctx, uploadIOTimeout)
+	defer cancel()
+
+	select {
+	case err := <-result:
+		return err
+	case <-boundedCtx.Done():
+		if conn, ok := writer.(interface{ NetConn() net.Conn }); ok {
+			_ = conn.NetConn().Close()
+		}
+
+		return fmt.Errorf("the Freebox did not answer the upload within %s: %w", uploadIOTimeout, boundedCtx.Err())
+	}
+}
+
+// writeUpload writes content to an upload writer, checks that every byte was
+// accepted and bounds how long the Freebox may take to acknowledge it.
+func writeUpload(ctx context.Context, writer io.Writer, content []byte) error {
+	ginkgo.GinkgoHelper()
+
+	written := 0
+
+	err := awaitUploadIO(ctx, writer, func() error {
+		var err error
+		written, err = writer.Write(content)
+
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	if written != len(content) {
+		return fmt.Errorf("wrote %d of the %d bytes of the upload", written, len(content))
+	}
+
+	return nil
+}
+
+// closeUpload shuts an upload down and bounds how long a Freebox may take to
+// acknowledge the finalize or the cancel.
+func closeUpload(ctx context.Context, writer io.Writer, closeWriter func() error) error {
+	ginkgo.GinkgoHelper()
+
+	return awaitUploadIO(ctx, writer, closeWriter)
 }
 
 // deleteUploadLeftovers deletes every upload task for directory/filename and the
@@ -253,10 +330,8 @@ func uploadFile(ctx context.Context, fbClient client.Client, directory, filename
 
 	writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
 
-	written, err := writer.Write(content)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	gomega.Expect(written).To(gomega.Equal(len(content)))
-	gomega.Expect(closeWriter()).To(gomega.Succeed())
+	gomega.Expect(writeUpload(ctx, writer, content)).To(gomega.Succeed())
+	gomega.Expect(closeUpload(ctx, writer, closeWriter)).To(gomega.Succeed())
 
 	return identifier
 }
