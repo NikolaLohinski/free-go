@@ -58,10 +58,14 @@ func (f *Fake) SeedLanInterface(name string, hosts ...types.LanInterfaceHost) {
 }
 
 // SeedDirectory creates a directory and any missing parent directories in the
-// in-memory filesystem. It is a no-op if an ancestor is a regular file, and
-// clears any virtual disk metadata previously registered at dirPath so a path
-// is never both a directory and a virtual disk.
+// in-memory filesystem. It is a no-op if dirPath ends in "." or "..", if an
+// ancestor is a regular file, and clears any virtual disk metadata previously
+// registered at dirPath so a path is never both a directory and a virtual disk.
 func (f *Fake) SeedDirectory(dirPath string) {
+	if hasDotBaseSegment(dirPath) {
+		return
+	}
+
 	modTime := f.nowUnixUint64()
 
 	f.mu.Lock()
@@ -90,8 +94,13 @@ func (f *Fake) SeedDirectory(dirPath string) {
 // SeedFile creates or overwrites a file (and any missing parent directories) in
 // the in-memory filesystem. If filePath currently names a directory, its
 // descendants are removed first so no orphaned entries remain. It is a no-op
-// for the root path "/" or when an ancestor is a regular file.
+// for the root path "/", paths ending in "." or "..", or when an ancestor is a
+// regular file.
 func (f *Fake) SeedFile(filePath string, content []byte, contentType string) {
+	if hasDotBaseSegment(filePath) {
+		return
+	}
+
 	modTime := f.nowUnixUint64()
 
 	f.mu.Lock()
@@ -103,8 +112,13 @@ func (f *Fake) SeedFile(filePath string, content []byte, contentType string) {
 
 // SeedVirtualDisk registers a virtual disk entry and ensures a backing file
 // exists at diskPath in the in-memory filesystem. It is a no-op if diskPath is
-// root, names an existing directory, or has a regular-file ancestor.
+// root, ends in "." or "..", names an existing directory, or has a regular-file
+// ancestor.
 func (f *Fake) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
+	if hasDotBaseSegment(diskPath) {
+		return
+	}
+
 	modTime := f.nowUnixUint64()
 
 	f.mu.Lock()

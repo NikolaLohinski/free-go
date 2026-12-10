@@ -63,6 +63,24 @@ func joinFSKey(parent, name string) string {
 	return normalizeFSKey(parentKey + "/" + trimmedName)
 }
 
+// hasDotBaseSegment reports whether rawPath's final non-slash segment is "."
+// or "..", which refer to the current or parent directory rather than a real
+// child entry. Dotfiles such as ".thumbs", ".hidden", "..foo", and "a..b"
+// return false.
+func hasDotBaseSegment(rawPath string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	if trimmed == "" {
+		return false
+	}
+
+	base := trimmed
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 {
+		base = trimmed[idx+1:]
+	}
+
+	return base == "." || base == ".."
+}
+
 func splitFSKey(key string) (parentKey, name string) {
 	if key == "" {
 		return "", ""
@@ -403,6 +421,13 @@ func (f *Fake) snapshotDirChildren(dirPath string) ([]types.FileInfo, error) {
 
 	for _, childKey := range childKeys {
 		_, childName := splitFSKey(childKey)
+		// Mirror client/filesystem.go: the Freebox v16.1 fs/ls endpoint returns
+		// "." and ".." as ordinary entries, which ListFiles never yields, while
+		// dotfiles such as ".thumbs", ".hidden", "..foo", and "a..b" remain.
+		if childName == "." || childName == ".." {
+			continue
+		}
+
 		childReqPath := goPath.Join(cleanDir, childName)
 		files = append(files, buildFileInfoForRequest(childReqPath, f.fsEntries[childKey]))
 	}
@@ -411,7 +436,9 @@ func (f *Fake) snapshotDirChildren(dirPath string) ([]types.FileInfo, error) {
 }
 
 // ListFiles iterates over sorted FileInfo entries for the direct children of
-// dirPath, excluding dirPath itself. The snapshot is taken under a read lock
+// dirPath, excluding dirPath itself and never yielding "." or ".." entries
+// (dotfiles such as ".thumbs", ".hidden", "..foo", and "a..b" remain listed,
+// mirroring client/filesystem.go). The snapshot is taken under a read lock
 // that is released before yielding so callers may safely invoke other Fake
 // methods during iteration. A canceled context (checked before the error hook,
 // after the hook, after snapshotting even for empty directories, and before
@@ -483,20 +510,19 @@ func (f *Fake) CreateDirectory(ctx context.Context, parent, name string) (string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	targetKey := joinFSKey(parent, name)
-	if f.hasFileAncestorLocked(targetKey) {
+	if err := f.validateDirParentLocked(normalizeFSKey(parent)); err != nil {
+		return "", err
+	}
+
+	if hasDotBaseSegment(name) {
 		return "", client.ErrDestinationConflict
 	}
 
+	targetKey := joinFSKey(parent, name)
 	targetParentKey, _ := splitFSKey(targetKey)
 
-	parentEntry, ok := f.fsEntries[targetParentKey]
-	if !ok {
-		return "", client.ErrPathNotFound
-	}
-
-	if !parentEntry.isDir {
-		return "", client.ErrDestinationConflict
+	if err := f.validateDirParentLocked(targetParentKey); err != nil {
+		return "", err
 	}
 
 	if _, exists := f.fsEntries[targetKey]; exists {
@@ -510,6 +536,23 @@ func (f *Fake) CreateDirectory(ctx context.Context, parent, name string) (string
 	}
 
 	return goPath.Join(parent, name), nil
+}
+
+func (f *Fake) validateDirParentLocked(parentKey string) error {
+	if f.hasFileAncestorLocked(parentKey) {
+		return client.ErrDestinationConflict
+	}
+
+	parentEntry, exists := f.fsEntries[parentKey]
+	if !exists {
+		return client.ErrPathNotFound
+	}
+
+	if !parentEntry.isDir {
+		return client.ErrDestinationConflict
+	}
+
+	return nil
 }
 
 // RemoveFiles removes all specified files and directory subtrees (clearing all
@@ -673,10 +716,19 @@ func isPathOverlappingAny(pathKey string, targets []string) bool {
 	return false
 }
 
+// executeTransferStepLocked resolves each source against the live staged tree
+// while consulting initialEntries (the immutable pre-transfer snapshot) so a
+// parent-first move of a same-basename parent/child pair still detects the
+// destination collision instead of masking it as FileTaskErrorFileNotFound.
+//
+// Note: exact Freebox firmware responses for overlapping multi-source requests
+// are unverified against a real device; client/filesystem.go maps
+// destination_conflict on fs/mv/ and returns fs/cp/ errors wrapped.
 func (f *Fake) executeTransferStepLocked(
 	src, rawDstKey, mode string,
 	multiSource, move bool,
 	modTime uint64,
+	initialEntries map[string]*fsEntry,
 	writtenDestinations *[]string,
 	task *types.FileSystemTask,
 ) error {
@@ -687,7 +739,7 @@ func (f *Fake) executeTransferStepLocked(
 		return nil
 	}
 
-	srcEntry, ok := f.fsEntries[srcKey]
+	srcEntry, existsNow, ok := lookupTransferSource(f.fsEntries, initialEntries, srcKey)
 	if !ok {
 		task.Error = types.FileTaskErrorFileNotFound
 
@@ -695,38 +747,85 @@ func (f *Fake) executeTransferStepLocked(
 	}
 
 	dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, multiSource)
-	if srcKey == dstKey {
-		task.Error = types.FileTaskErrorSameFile
-
+	if !validateTransferPaths(srcKey, dstKey, task) {
 		return nil
 	}
 
-	if isNestedTransfer(srcKey, dstKey) {
-		task.Error = types.FileTaskErrorCopyIntoItself
-
-		return nil
-	}
-
-	if f.hasFileAncestorLocked(dstKey) {
-		return transferConflictError(move, "destination ancestor is not a directory")
-	}
-
-	step, err := f.planConflictLocked(srcKey, srcEntry, dstKey, mode, move)
+	step, err := f.planTransferStepLocked(srcKey, srcEntry, dstKey, mode, move, *writtenDestinations)
 	if err != nil {
 		return err
+	}
+
+	if !existsNow {
+		task.Error = types.FileTaskErrorFileNotFound
+
+		return nil
 	}
 
 	if step.skip {
 		return nil
 	}
 
-	if isPathOverlappingAny(step.dstKey, *writtenDestinations) {
-		return transferConflictError(move, "destination collides with another transfer in the same request")
-	}
-
 	f.applyTransferStepLocked(step, move, modTime, writtenDestinations)
 
 	return nil
+}
+
+func lookupTransferSource(
+	liveEntries, initialEntries map[string]*fsEntry,
+	srcKey string,
+) (entry *fsEntry, existsNow, ok bool) {
+	if live, exists := liveEntries[srcKey]; exists {
+		return live, true, true
+	}
+
+	if initial, existed := initialEntries[srcKey]; existed {
+		return initial, false, true
+	}
+
+	return nil, false, false
+}
+
+func validateTransferPaths(srcKey, dstKey string, task *types.FileSystemTask) bool {
+	if srcKey == dstKey {
+		task.Error = types.FileTaskErrorSameFile
+
+		return false
+	}
+
+	if isNestedTransfer(srcKey, dstKey) {
+		task.Error = types.FileTaskErrorCopyIntoItself
+
+		return false
+	}
+
+	return true
+}
+
+func (f *Fake) planTransferStepLocked(
+	srcKey string,
+	srcEntry *fsEntry,
+	dstKey, mode string,
+	move bool,
+	writtenDestinations []string,
+) (plannedTransfer, error) {
+	if f.hasFileAncestorLocked(dstKey) {
+		return plannedTransfer{}, transferConflictError(move, "destination ancestor is not a directory")
+	}
+
+	step, err := f.planConflictLocked(srcKey, srcEntry, dstKey, mode, move)
+	if err != nil {
+		return plannedTransfer{}, err
+	}
+
+	if !step.skip && isPathOverlappingAny(step.dstKey, writtenDestinations) {
+		return plannedTransfer{}, transferConflictError(
+			move,
+			"destination collides with another transfer in the same request",
+		)
+	}
+
+	return step, nil
 }
 
 func (f *Fake) applyTransferStepLocked(
@@ -794,11 +893,7 @@ func (f *Fake) transferFiles(
 	defer f.mu.Unlock()
 
 	rawDstKey := normalizeFSKey(destination)
-	if err := f.validateMultiSourceCollisionsLocked(sources, rawDstKey, mode, move); err != nil {
-		return types.FileSystemTask{}, err
-	}
-
-	restore := f.snapshotFSStateLocked()
+	initialEntries, restore := f.snapshotFSStateLocked()
 
 	multiSource := len(sources) > 1
 	writtenDestinations := make([]string, 0, len(sources))
@@ -808,7 +903,7 @@ func (f *Fake) transferFiles(
 
 	for _, src := range sources {
 		syncErr := f.executeTransferStepLocked(
-			src, rawDstKey, mode, multiSource, move, modTime, &writtenDestinations, &taskDraft,
+			src, rawDstKey, mode, multiSource, move, modTime, initialEntries, &writtenDestinations, &taskDraft,
 		)
 		if syncErr != nil {
 			restore()
@@ -833,71 +928,12 @@ func (f *Fake) transferFiles(
 	return cloneFSTask(task), nil
 }
 
-// validateMultiSourceCollisionsLocked detects overlapping resolved destinations
-// among steps that will actually write before staging any step, so an earlier
-// parent move cannot remove a same-basename child and mask a destination
-// conflict as FileTaskErrorFileNotFound, while sources skipped by Recent mode
-// (not newer than the existing destination) do not cause false conflicts.
-//
-// Note: exact Freebox firmware responses for overlapping multi-source requests
-// are unverified against a real device; client/filesystem.go maps
-// destination_conflict on fs/mv/ and returns fs/cp/ errors wrapped.
-func (f *Fake) validateMultiSourceCollisionsLocked(
-	sources []string,
-	rawDstKey, mode string,
-	move bool,
-) error {
-	if len(sources) <= 1 ||
-		mode == string(types.FileCopyModeSkip) ||
-		mode == string(types.FileCopyModeBoth) {
-		return nil
-	}
-
-	resolved := make([]string, 0, len(sources))
-
-	for _, src := range sources {
-		srcKey := normalizeFSKey(src)
-
-		srcEntry, ok := f.fsEntries[srcKey]
-		if !ok {
-			return nil
-		}
-
-		dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, true)
-		if srcKey == dstKey || isNestedTransfer(srcKey, dstKey) {
-			return nil
-		}
-
-		if f.willSkipTransferLocked(srcEntry, dstKey, mode) {
-			continue
-		}
-
-		if isPathOverlappingAny(dstKey, resolved) {
-			return transferConflictError(move, "destination collides with another transfer in the same request")
-		}
-
-		resolved = append(resolved, dstKey)
-	}
-
-	return nil
-}
-
-func (f *Fake) willSkipTransferLocked(srcEntry *fsEntry, dstKey, mode string) bool {
-	if mode != string(types.FileCopyModeRecent) {
-		return false
-	}
-
-	existing, exists := f.fsEntries[dstKey]
-
-	return exists && srcEntry.modTime <= existing.modTime
-}
-
-func (f *Fake) snapshotFSStateLocked() func() {
+func (f *Fake) snapshotFSStateLocked() (map[string]*fsEntry, func()) {
 	savedEntries := maps.Clone(f.fsEntries)
 	savedDisks := maps.Clone(f.virtualDisks)
 	savedGen := f.nextFSGen
 
-	return func() {
+	return savedEntries, func() {
 		f.fsEntries = savedEntries
 		f.virtualDisks = savedDisks
 		f.nextFSGen = savedGen
