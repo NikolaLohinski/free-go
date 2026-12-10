@@ -34,31 +34,16 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 			address := dhcpLeaseAddress(ctx, fbClient)
 			comment := uniqueTestName("dhcp")
 
+			// Registered before the lease is created: a create that fails
+			// after the Freebox stored the lease leaves nothing behind.
+			deferDeleteStaticLease(fbClient, mac, comment)
+
 			_, err := fbClient.CreateDHCPStaticLease(ctx, types.DHCPStaticLeasePayload{
 				Mac:     mac,
 				IP:      address,
 				Comment: comment,
 			})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-			// The lease is looked up by MAC so the cleanup never depends on
-			// the shape of the create response.
-			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-				leases, err := fbClient.ListDHCPStaticLease(cleanupCtx)
-				gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-				for _, lease := range leases {
-					if !strings.EqualFold(lease.Mac, mac) {
-						continue
-					}
-
-					err := fbClient.DeleteDHCPStaticLease(cleanupCtx, lease.ID)
-					if errors.Is(err, client.ErrDHCPStaticLeaseNotFound) {
-						continue
-					}
-					gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete static lease %q", lease.ID))
-				}
-			})
 
 			leaseID := findStaticLeaseID(ctx, fbClient, mac)
 
@@ -96,6 +81,36 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 		})
 	})
 })
+
+// deferDeleteStaticLease registers the deletion of the static leases this run
+// created for mac. Both the MAC and the free-go-e2e- comment are matched, so a
+// lease another host already had on that MAC is never deleted; the lease is
+// looked up again when the cleanup runs, so a failed create is a no-op and a
+// lease the spec already deleted is not an error.
+func deferDeleteStaticLease(fbClient client.Client, mac, comment string) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		if !isOwnTestName(comment) {
+			return
+		}
+
+		leases, err := fbClient.ListDHCPStaticLease(cleanupCtx)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		for _, lease := range leases {
+			if !strings.EqualFold(lease.Mac, mac) || !isOwnTestName(lease.Comment) {
+				continue
+			}
+
+			err := fbClient.DeleteDHCPStaticLease(cleanupCtx, lease.ID)
+			if errors.Is(err, client.ErrDHCPStaticLeaseNotFound) {
+				continue
+			}
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete static lease %q", lease.ID))
+		}
+	})
+}
 
 const dhcpLeaseAddressEnv = "FREEBOX_E2E_DHCP_LEASE_IP"
 

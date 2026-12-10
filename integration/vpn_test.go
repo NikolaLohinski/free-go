@@ -97,23 +97,47 @@ func createVPNUser(ctx context.Context, fbClient client.Client) string {
 
 	login := uniqueTestName("vpn")
 
+	// Registered before the user is created: a create that fails after the
+	// Freebox stored the user leaves nothing behind.
+	deferDeleteVPNUser(fbClient, login)
+
 	created, err := fbClient.CreateVPNUser(ctx, types.VPNUserPayload{
 		Login:    login,
 		Password: randomHex(8),
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		err := fbClient.DeleteVPNUser(cleanupCtx, login)
-		if errors.Is(err, client.ErrVPNUserNotFound) {
-			return
-		}
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
-	})
-
 	gomega.Expect(created.Login).To(gomega.Equal(login))
 
 	return login
+}
+
+// deferDeleteVPNUser registers the deletion of the VPN user this run created
+// under login. The user is looked up again when the cleanup runs, so a failed
+// create is a no-op and a user the spec already deleted is not an error.
+func deferDeleteVPNUser(fbClient client.Client, login string) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		if !isOwnTestName(login) {
+			return
+		}
+
+		users, err := fbClient.ListVPNUsers(cleanupCtx)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		for _, user := range users {
+			if user.Login != login {
+				continue
+			}
+
+			err := fbClient.DeleteVPNUser(cleanupCtx, login)
+			if errors.Is(err, client.ErrVPNUserNotFound) {
+				continue
+			}
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
+		}
+	})
 }
 
 // safeErrorDescription describes err without its text, which may include a

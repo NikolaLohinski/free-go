@@ -102,24 +102,49 @@ var _ = ginkgo.Describe("download task scenarios", ginkgo.Label("mutating", "own
 func addDownloadTask(ctx context.Context, fbClient client.Client, directory, filename string) int64 {
 	ginkgo.GinkgoHelper()
 
+	// Registered before the task is added: a create that fails after the
+	// Freebox stored the task leaves nothing behind, and the identifier it
+	// returns is not usable until it does.
+	deferDeleteDownloadTask(fbClient, directory, filename)
+
 	identifier, err := fbClient.AddDownloadTask(ctx, types.DownloadRequest{
 		DownloadURLs:      []string{downloadTestURL},
 		DownloadDirectory: directory,
 		Filename:          filename,
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-
-	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		err := fbClient.DeleteDownloadTask(cleanupCtx, identifier)
-		if errors.Is(err, client.ErrTaskNotFound) {
-			return
-		}
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete download task %d", identifier))
-	})
-
-	gomega.Expect(identifier).ToNot(gomega.BeZero())
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no download task identifier")
 
 	return identifier
+}
+
+// deferDeleteDownloadTask registers the deletion of the download tasks this
+// run created for directory/filename. The tasks are looked up again when the
+// cleanup runs, so a failed create is a no-op and a task the spec already
+// deleted is not an error; a task without an identifier is never a target.
+func deferDeleteDownloadTask(fbClient client.Client, directory, filename string) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		if !isOwnTestName(filename) {
+			return
+		}
+
+		tasks, err := fbClient.ListDownloadTasks(cleanupCtx)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		for _, task := range tasks {
+			if task.ID == 0 || task.Name != filename || string(task.DownloadDirectory) != directory {
+				continue
+			}
+
+			err := fbClient.DeleteDownloadTask(cleanupCtx, task.ID)
+			if errors.Is(err, client.ErrTaskNotFound) {
+				continue
+			}
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete download task %d of %q", task.ID, filename))
+		}
+	})
 }
 
 // waitForDownloadTask waits until the download task is done and fails fast

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -171,18 +172,45 @@ func createVirtualDisk(ctx context.Context, fbClient client.Client, directory st
 	return diskPath
 }
 
-// createVirtualMachine creates a VM and registers its deletion right away.
+// createVirtualMachine creates a VM from payload and deletes it once the spec
+// is over, unless the spec already did.
 func createVirtualMachine(ctx context.Context, fbClient client.Client, payload types.VirtualMachinePayload) types.VirtualMachine {
 	ginkgo.GinkgoHelper()
+
+	// Registered before the VM is created: a create that fails after the
+	// Freebox stored the VM leaves nothing behind, and the identifier it
+	// returns is not usable until it does.
+	deferDeleteVirtualMachine(fbClient, payload.DiskPath)
 
 	created, err := fbClient.CreateVirtualMachine(ctx, payload)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		deleteVirtualMachine(cleanupCtx, fbClient, created.ID)
-	})
-
 	return created
+}
+
+// deferDeleteVirtualMachine registers the deletion of the VMs this run created
+// on diskPath, which is a scratch disk of this run and survives a rename of the
+// VM. The VMs are looked up again when the cleanup runs, so a failed create is a
+// no-op and a VM the spec already deleted is not an error.
+func deferDeleteVirtualMachine(fbClient client.Client, diskPath types.Base64Path) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		if !isOwnTestName(path.Base(string(diskPath))) {
+			return
+		}
+
+		machines, err := fbClient.ListVirtualMachines(cleanupCtx)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		for _, machine := range machines {
+			if machine.DiskPath != diskPath || !isOwnTestName(machine.Name) {
+				continue
+			}
+
+			deleteVirtualMachine(cleanupCtx, fbClient, machine.ID)
+		}
+	})
 }
 
 // runVirtualDiskTask waits for a virtual disk task to finish without error,
