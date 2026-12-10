@@ -246,10 +246,9 @@ var _ = Describe("filesystem", func() {
 			dirPathBase64 = "cGF0aC90by9kaXI="
 		)
 		var (
-			listCtx     context.Context
-			cancelList  context.CancelFunc
-			breakAfter  int
-			cancelAfter int
+			cancelBefore bool
+			breakAfter   int
+			cancelAfter  int
 
 			files []types.FileInfo
 			errs  []error
@@ -297,12 +296,15 @@ var _ = Describe("filesystem", func() {
 			return result
 		}
 		BeforeEach(func() {
-			breakAfter, cancelAfter = 0, 0
+			cancelBefore, breakAfter, cancelAfter = false, 0, 0
 			files, errs = nil, nil
-			listCtx, cancelList = context.WithCancel(context.Background())
-			DeferCleanup(func() { cancelList() })
 		})
-		JustBeforeEach(func() {
+		JustBeforeEach(func(ctx SpecContext) {
+			listCtx, cancelList := context.WithCancel(ctx)
+			defer cancelList()
+			if cancelBefore {
+				cancelList()
+			}
 			for file, err := range freeboxClient.ListFiles(listCtx, dirPath) {
 				if err != nil {
 					errs = append(errs, err)
@@ -432,7 +434,7 @@ var _ = Describe("filesystem", func() {
 		})
 		Context("when the context is canceled before listing", func() {
 			BeforeEach(func() {
-				cancelList()
+				cancelBefore = true
 			})
 			It("should yield the context error without requesting a page", func() {
 				Expect(files).To(BeEmpty())
