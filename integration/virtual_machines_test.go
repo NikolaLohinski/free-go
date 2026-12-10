@@ -62,7 +62,19 @@ var _ = Describe("virtual machines", Ordered, func() {
 	})
 	Context("full lifecycle for a virtual machine", func() {
 		It("should not return an error nor unexpected responses", func(ctx SpecContext) {
-			// Registered first so it runs after the event listener teardown below.
+			// Registered before the leak check, so LIFO deletes a virtual
+			// machine left behind by a failing spec once the leak check and
+			// the event listener teardown below are over.
+			var virtualMachineID int64
+			DeferCleanup(func(cleanupCtx SpecContext) {
+				if virtualMachineID == 0 {
+					return
+				}
+
+				deleteVirtualMachine(cleanupCtx, freeboxClient, virtualMachineID)
+			})
+
+			// Registered second so it runs after the event listener teardown below.
 			expectNoLeakedGoroutines()
 
 			// create the virtual machine
@@ -75,6 +87,7 @@ var _ = Describe("virtual machines", Ordered, func() {
 				VCPUs:    1,
 			})
 			Expect(err).To(BeNil())
+			virtualMachineID = virtualMachine.ID
 
 			// register for state change, and stop listening once the spec is over
 			// (the spec context is canceled as soon as the spec returns);
