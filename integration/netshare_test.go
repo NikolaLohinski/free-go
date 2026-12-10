@@ -9,7 +9,7 @@ import (
 	"github.com/onsi/gomega"
 )
 
-var _ = ginkgo.Describe("netshare read-only scenarios", func() {
+var _ = ginkgo.Describe("netshare read-only scenarios", ginkgo.Label("read-only"), func() {
 	var fbClient client.Client
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {

@@ -31,14 +31,14 @@ func pollStream(stream <-chan types.Event) (types.Event, bool, bool) {
 	}
 }
 
-var _ = ginkgo.Describe("events websocket scenarios", func() {
+var _ = ginkgo.Describe("events websocket scenarios", ginkgo.Label("read-only"), func() {
 	var fbClient client.Client
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
 		const leakCheckTimeout = 5 * time.Second
 
-		fbClient, _ = newAuthenticatedClient(ctx)
-
+		// Register the goroutine-leak assertion first so LIFO executes it LAST,
+		// after both the stream cleanup owner and Logout have finished.
 		snapshot := gleak.Goroutines()
 		ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 			gomega.Eventually(gleak.Goroutines).
@@ -51,6 +51,8 @@ var _ = ginkgo.Describe("events websocket scenarios", func() {
 					gleak.IgnoringInBacktrace("net/http.(*http2ClientConn).readLoop"),
 				))
 		})
+
+		fbClient, _ = newAuthenticatedClient(ctx)
 	})
 
 	ginkgo.Context("subscribing to event notifications", func() {
@@ -67,20 +69,55 @@ var _ = ginkgo.Describe("events websocket scenarios", func() {
 			}
 
 			listenCtx, cancel := context.WithCancel(ctx)
-			ginkgo.DeferCleanup(cancel)
-
 			listenCh := make(chan listenResult, 1)
+
+			var stream chan types.Event
+
+			// Registered after BeforeEach cleanups so LIFO executes it FIRST,
+			// ensuring listenCtx is canceled and any stream (including a late
+			// registration result) is drained before Logout and the gleak check.
+			ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+				cancel()
+
+				cleanupStream := stream
+				if cleanupStream == nil {
+					select {
+					case lateRes := <-listenCh:
+						cleanupStream = lateRes.stream
+					default:
+					}
+				}
+
+				if cleanupStream == nil {
+					return
+				}
+
+				gomega.Eventually(func(assertion gomega.Gomega) {
+					for {
+						_, received, closed := pollStream(cleanupStream)
+						if closed {
+							return
+						}
+
+						if !received {
+							assertion.Expect(closed).To(gomega.BeTrue(), "waiting for event stream to close during cleanup")
+
+							return
+						}
+					}
+				}).WithContext(cleanupCtx).WithTimeout(closeTimeout).Should(gomega.Succeed())
+			})
 
 			go func() {
 				defer ginkgo.GinkgoRecover()
 
-				stream, err := fbClient.ListenEvents(listenCtx, []types.EventDescription{
+				eventStream, err := fbClient.ListenEvents(listenCtx, []types.EventDescription{
 					{
 						Source: types.EventSourceLANHost,
 						Name:   types.EventHostL3AddrReachable,
 					},
 				})
-				listenCh <- listenResult{stream: stream, err: err}
+				listenCh <- listenResult{stream: eventStream, err: err}
 			}()
 
 			var res listenResult
@@ -88,12 +125,13 @@ var _ = ginkgo.Describe("events websocket scenarios", func() {
 				WithContext(ctx).
 				WithTimeout(listenTimeout).
 				Should(gomega.Receive(&res))
+			stream = res.stream
 			gomega.Expect(res.err).ToNot(gomega.HaveOccurred())
-			gomega.Expect(res.stream).ToNot(gomega.BeNil())
+			gomega.Expect(stream).ToNot(gomega.BeNil())
 
 			gomega.Consistently(func(assertion gomega.Gomega) {
 				for {
-					event, received, closed := pollStream(res.stream)
+					event, received, closed := pollStream(stream)
 					assertion.Expect(closed).To(gomega.BeFalse(), "event stream closed unexpectedly before cancel")
 
 					if !received {
@@ -108,7 +146,7 @@ var _ = ginkgo.Describe("events websocket scenarios", func() {
 
 			gomega.Eventually(func(assertion gomega.Gomega) {
 				for {
-					event, received, closed := pollStream(res.stream)
+					event, received, closed := pollStream(stream)
 					if closed {
 						return
 					}

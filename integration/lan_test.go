@@ -10,7 +10,7 @@ import (
 	"github.com/onsi/gomega/gstruct"
 )
 
-var _ = ginkgo.Describe("lan scenarios", func() {
+var _ = ginkgo.Describe("lan scenarios", ginkgo.Label("read-only"), func() {
 	var fbClient client.Client
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
