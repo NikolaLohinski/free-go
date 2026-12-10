@@ -126,18 +126,10 @@ func deferDeleteVPNUser(fbClient client.Client, login string) {
 		users, err := fbClient.ListVPNUsers(cleanupCtx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-		var unidentified []string
-
 		for _, user := range users {
+			// The login is the one this spec created, so it is never empty and
+			// the DELETE cannot address the whole collection.
 			if user.Login != login {
-				continue
-			}
-
-			// Deleting with no login would target every VPN user of the
-			// Freebox rather than this one.
-			if user.Login == "" {
-				unidentified = append(unidentified, missingIdentifier("VPN user", login))
-
 				continue
 			}
 
@@ -147,8 +139,6 @@ func deferDeleteVPNUser(fbClient client.Client, login string) {
 			}
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete VPN user %q", login))
 		}
-
-		gomega.Expect(unidentified).To(gomega.BeEmpty(), "failed to clean up the VPN users of this spec")
 	})
 }
 

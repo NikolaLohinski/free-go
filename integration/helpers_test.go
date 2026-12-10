@@ -99,16 +99,13 @@ func createScratchDirectory(ctx context.Context, fbClient client.Client, suffix 
 }
 
 // removeScratchDirectory removes a scratch directory this run created, unless it
-// is already gone.
+// is already gone. The prefix check also rejects an empty path, whose base is
+// ".", so no request is ever built from one.
 func removeScratchDirectory(ctx context.Context, fbClient client.Client, directory string) {
 	ginkgo.GinkgoHelper()
 
 	if !isOwnTestName(path.Base(directory)) {
 		return
-	}
-
-	if directory == "" {
-		ginkgo.Fail("cannot remove a scratch directory without a path: the Freebox returned none", 1)
 	}
 
 	_, err := fbClient.GetFileInfo(ctx, directory)
@@ -208,21 +205,43 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 		Size:     size,
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
-	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no upload task identifier")
 
+	// Registered before anything is asserted about the returned metadata: a
+	// start the Freebox answered with an unusable identifier still opened a
+	// socket this spec owns and must close.
 	shutdown := onceShutdown(writer, writer.Close)
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		// Deferred so the task is deleted even when the shutdown below stalls
-		// or fails.
-		defer deleteUploadTask(cleanupCtx, fbClient, identifier)
-
-		// The upload may already be canceled server-side; only the
-		// websocket teardown matters here.
-		_ = shutdown(cleanupCtx)
+		uploadTeardown(cleanupCtx, fbClient, identifier, shutdown)()
 	})
 
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no upload task identifier")
+
 	return writer, shutdown, identifier
+}
+
+// uploadTeardown returns the cleanup of one upload: it closes the socket, then
+// deletes the task, and only when the Freebox identified it. An upload the
+// Freebox started with no usable identifier is still closed, and its socket is
+// never leaked to the next spec.
+func uploadTeardown(ctx context.Context, fbClient client.Client, identifier int64, shutdown func(context.Context) error) func() {
+	return func() {
+		// Deferred so the task is deleted even when the shutdown below stalls
+		// or fails.
+		defer func() {
+			// A task without an identifier is never a delete target: the
+			// request would address another task, or none.
+			if identifier == 0 {
+				return
+			}
+
+			deleteUploadTask(ctx, fbClient, identifier)
+		}()
+
+		// The upload may already be canceled server-side; only the websocket
+		// teardown matters here.
+		_ = shutdown(ctx)
+	}
 }
 
 // onceShutdown returns the single, bounded shutdown of an upload: the first
@@ -321,8 +340,18 @@ func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, director
 	// Compared the same way FileUploadStart matches its own task.
 	dirname := string(types.Base64Path(directory))
 
+	var unidentified []string
+
 	for _, task := range tasks {
 		if task.UploadName != filename || task.Dirname != dirname {
+			continue
+		}
+
+		// A task without an identifier is never a delete target: the request
+		// would address another task, or none.
+		if task.ID == 0 {
+			unidentified = append(unidentified, missingIdentifier("upload task", filename))
+
 			continue
 		}
 
@@ -333,9 +362,16 @@ func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, director
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete upload task %d of %q", task.ID, filename))
 	}
 
-	path := directory + "/" + filename
+	removeUploadedFile(ctx, fbClient, directory+"/"+filename)
 
-	_, err = fbClient.GetFileInfo(ctx, path)
+	gomega.Expect(unidentified).To(gomega.BeEmpty(), "failed to clean up the upload tasks of this spec")
+}
+
+// removeUploadedFile removes path if the Freebox stored the partial upload.
+func removeUploadedFile(ctx context.Context, fbClient client.Client, path string) {
+	ginkgo.GinkgoHelper()
+
+	_, err := fbClient.GetFileInfo(ctx, path)
 	if errors.Is(err, client.ErrPathNotFound) {
 		return
 	}
