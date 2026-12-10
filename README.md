@@ -366,9 +366,13 @@ New specs that write to the Freebox carry the `mutating` label plus one of:
 * `own-resources`: create and remove their own `free-go-e2e-` resources ;
 * `global-config`: serial round-trips of Freebox-wide settings that restore the original values.
 
-A run is meant to select positively what it may do, for example `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration`. Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own today: that variable only skips the labeled writes, while the unlabeled legacy specs still run.
+Specs that only read carry the `read-only` label. A run is meant to select positively what it may do, for example:
+* `ginkgo -tags=integration --label-filter='read-only' ./integration` runs the read-only baseline, currently 30 of the 59 specs ;
+* `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration` runs the labeled specs that only touch resources they create.
 
-Of the baseline read-only specs, only the 16 client-options specs carry the `read-only` label; the rest carry no label yet, so `--label-filter='read-only'` selects those 16 only. Selecting the whole read-only baseline positively therefore needs the spec labels and the dispatch that `#61` brings; until they land, filter per area with `--label-filter`, keeping in mind that an unfiltered run also runs the legacy specs.
+Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own: that variable only skips the labeled writes, while the unlabeled legacy specs still run. Those carry no label, so no positive filter selects them, and an unfiltered run always picks them up.
+
+The `integration` workflow applies the same split: its `workflow_dispatch` input `suite` defaults to `read-only`, which runs `-ginkgo.label-filter=read-only`, and an event that does not set the input (a `push` to `main`, for instance) resolves to the same selection; `full-including-writes` runs `mage go:integration` instead, unlabeled legacy writers included.
 
 Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
