@@ -352,21 +352,23 @@ To run the integration tests, you will first need the following environment vari
 * `FREEBOX_TOKEN`: The private token to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
 * `FREEBOX_ROOT` *(optional)*: Root disk name used for filesystem and VM disk tests (defaults to `Freebox`) ;
 
+**Warning:** this suite mutates the Freebox it runs against. Run it against a Freebox you can afford to disturb, and do not treat `mage go:integration` as a safe default: it runs every spec, including the writing ones.
+
+The older port forwarding, file management and virtual machine specs are unlabeled and always create resources. They remove most of what they create, but not all of it: the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind once the specs are over.
+
 Then, you should be able to run:
 
 ```shell
 mage go:integration
 ```
 
-**Warning:** this suite mutates the Freebox it runs against. Run it against a Freebox you can afford to disturb, and do not treat the command above as a safe default.
-
-The older port forwarding, file management and virtual machine specs are unlabeled and always create resources. They remove most of what they create, but not all of it: the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind once the specs are over.
-
 New specs that write to the Freebox carry the `mutating` label plus one of:
 * `own-resources`: create and remove their own `free-go-e2e-` resources ;
 * `global-config`: serial round-trips of Freebox-wide settings that restore the original values.
 
-A run is meant to select positively what it may do, for example `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration`. Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own today: that variable only skips the labeled writes, while the unlabeled legacy specs still run, and the read-only specs carry no label of their own yet. Selecting the read-only specs positively therefore needs the spec labels and the dispatch that `#61` brings; until they land, filter per area with `--label-filter`, keeping in mind that an unfiltered run also runs the legacy specs.
+A run is meant to select positively what it may do, for example `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration`. Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own today: that variable only skips the labeled writes, while the unlabeled legacy specs still run.
+
+Of the baseline read-only specs, only the 16 client-options specs carry the `read-only` label; the rest carry no label yet, so `--label-filter='read-only'` selects those 16 only. Selecting the whole read-only baseline positively therefore needs the spec labels and the dispatch that `#61` brings; until they land, filter per area with `--label-filter`, keeping in mind that an unfiltered run also runs the legacy specs.
 
 Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
