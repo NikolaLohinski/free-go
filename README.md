@@ -358,13 +358,15 @@ Then, you should be able to run:
 mage go:integration
 ```
 
-**Warning:** the unfiltered suite writes to the Freebox. The older port forwarding, file management and virtual machine specs are unlabeled and always create (and remove) resources.
+**Warning:** this suite mutates the Freebox it runs against. Run it against a Freebox you can afford to disturb, and do not treat the command above as a safe default.
+
+The older port forwarding, file management and virtual machine specs are unlabeled and always create resources. They remove most of what they create, but not all of it: the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind once the specs are over.
 
 New specs that write to the Freebox carry the `mutating` label plus one of:
-* `own-resources`: create and remove their own `free-go-e2e-` resources. Run them alone with `ginkgo -tags=integration --label-filter='own-resources' ./integration` ;
-* `global-config`: serial round-trips of Freebox-wide settings that restore the original values. Run them alone with `ginkgo -tags=integration --label-filter='global-config' ./integration`.
+* `own-resources`: create and remove their own `free-go-e2e-` resources ;
+* `global-config`: serial round-trips of Freebox-wide settings that restore the original values.
 
-A run is meant to select positively what it may do: the read-only specs by their label, and these writes only once `FREEBOX_E2E_ALLOW_WRITES=true` is set and their labels are selected explicitly. Nothing relies on excluding writes from an otherwise unfiltered run.
+A run is meant to select positively what it may do, for example `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration`. Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own today: that variable only skips the labeled writes, while the unlabeled legacy specs still run, and the read-only specs carry no label of their own yet. Selecting the read-only specs positively therefore needs the spec labels and the dispatch that `#61` brings; until they land, filter per area with `--label-filter`, keeping in mind that an unfiltered run also runs the legacy specs.
 
 Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
