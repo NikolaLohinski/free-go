@@ -10,8 +10,6 @@ import (
 	"github.com/onsi/gomega/gstruct"
 )
 
-const isolatedDeviceEnv = "FREEBOX_E2E_ISOLATED_DEVICE"
-
 var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-resources"), func() {
 	var (
 		fbClient  client.Client

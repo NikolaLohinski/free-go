@@ -17,6 +17,11 @@ import (
 	"github.com/onsi/gomega/gstruct"
 )
 
+// isolatedDeviceEnv gates the one spec that writes to the live VPN client
+// pool: only a Freebox dedicated to these tests may give one of its addresses
+// away.
+const isolatedDeviceEnv = "FREEBOX_E2E_ISOLATED_DEVICE"
+
 var _ = ginkgo.Describe("vpn scenarios", ginkgo.Label("mutating", "own-resources"), func() {
 	var fbClient client.Client
 
