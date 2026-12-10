@@ -368,17 +368,18 @@ New specs that write to the Freebox carry the `mutating` label plus one of:
 
 Specs that only read carry the `read-only` label. A run is meant to select positively what it may do, for example:
 * `ginkgo -tags=integration --label-filter='read-only' ./integration` runs the read-only baseline, currently 30 of the 59 specs ;
-* `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration` runs the labeled specs that only touch resources they create.
+* `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration` runs the labeled specs that only touch resources they create; the few that need a value only the operator can give, listed below, skip unless it is set.
 
 Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own: that variable only skips the labeled writes, while the unlabeled legacy specs still run. Those carry no label, so no positive filter selects them, and an unfiltered run always picks them up.
 
 The `integration` workflow applies the same split: its `workflow_dispatch` input `suite` defaults to `read-only`, which runs `-ginkgo.label-filter=read-only`, and an event that does not set the input (a `push` to `main`, for instance) resolves to the same selection; `full-including-writes` runs `mage go:integration` instead, unlabeled legacy writers included.
 
-Some writes stay skipped unless explicitly enabled:
+Every labeled write spec skips unless `FREEBOX_E2E_ALLOW_WRITES=true` is set, and a few of them need a value only the operator can give:
+* `FREEBOX_E2E_ALLOW_WRITES=true`: required by every `mutating` spec, `own-resources` and `global-config` alike, which skip otherwise ;
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
 * `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
 * `FREEBOX_E2E_DOWNLOAD_NO_SAVED_NNTP_PASSWORD=true`: no NNTP (news) password is saved, required by the download configuration round-trip ;
-* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the VPN user update spec, which reserves an address of the live VPN client pool.
+* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the VPN user update spec alone, which reserves an address of the live VPN client pool.
 
 Known gaps in the cleanup of a real device:
 * the suite removes the upload task of each upload it starts, and only that one: it does not remove upload tasks device-wide, which would also remove tasks it did not create ;
