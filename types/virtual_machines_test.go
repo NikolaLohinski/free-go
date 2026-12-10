@@ -38,8 +38,9 @@ var _ = Describe("virtual machines", func() {
 					"total_cpus": 2
 				}`)
 			})
-			It("should unmarshal sata_ports as an empty slice", func() {
+			It("should unmarshal sata_ports as a non-nil empty slice", func() {
 				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).ToNot(BeNil())
 				Expect(*info).To(Equal(types.VirtualMachinesInfo{
 					USBUsed:     false,
 					SATAUsed:    false,
@@ -69,8 +70,9 @@ var _ = Describe("virtual machines", func() {
 					"sata_ports": []
 				}`)
 			})
-			It("should return an empty slice", func() {
+			It("should return a non-nil empty slice", func() {
 				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).ToNot(BeNil())
 				Expect(info.SATAPorts).To(Equal([]string{}))
 			})
 		})
@@ -80,9 +82,57 @@ var _ = Describe("virtual machines", func() {
 					"usb_ports": {}
 				}`)
 			})
-			It("should unmarshal usb_ports as an empty slice", func() {
+			It("should unmarshal usb_ports as a non-nil empty slice", func() {
 				Expect(*returnedErr).To(BeNil())
+				Expect(info.USBPorts).ToNot(BeNil())
 				Expect(info.USBPorts).To(Equal([]string{}))
+			})
+		})
+		Context("when usb_ports is a list of strings", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_ports": ["usb-external-type-a", "usb-external-type-c"]
+				}`)
+			})
+			It("should return the usb ports", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.USBPorts).To(Equal([]string{"usb-external-type-a", "usb-external-type-c"}))
+			})
+		})
+		Context("when usb_ports is an empty array", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"usb_ports": []
+				}`)
+			})
+			It("should return a non-nil empty slice", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.USBPorts).ToNot(BeNil())
+				Expect(info.USBPorts).To(Equal([]string{}))
+			})
+		})
+		Context("when sata_ports and usb_ports are omitted", func() {
+			BeforeEach(func() {
+				payload = []byte(`{
+					"total_cpus": 2
+				}`)
+			})
+			It("should leave nil fields nil without error", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect(info.SATAPorts).To(BeNil())
+				Expect(info.USBPorts).To(BeNil())
+				Expect(info.TotalCPUs).To(Equal(int64(2)))
+			})
+			Context("on a pre-populated struct", func() {
+				BeforeEach(func() {
+					info.SATAPorts = []string{"sata-existing"}
+					info.USBPorts = []string{"usb-existing"}
+				})
+				It("should preserve the existing port slices untouched", func() {
+					Expect(*returnedErr).To(BeNil())
+					Expect(info.SATAPorts).To(Equal([]string{"sata-existing"}))
+					Expect(info.USBPorts).To(Equal([]string{"usb-existing"}))
+				})
 			})
 		})
 		Context("when sata_ports is a non-empty object", func() {
@@ -105,15 +155,19 @@ var _ = Describe("virtual machines", func() {
 				Expect(*returnedErr).ToNot(BeNil())
 			})
 		})
-		Context("when sata_ports is null", func() {
+		Context("when sata_ports and usb_ports are explicitly null", func() {
 			BeforeEach(func() {
+				info.SATAPorts = []string{"sata-existing"}
+				info.USBPorts = []string{"usb-existing"}
 				payload = []byte(`{
-					"sata_ports": null
+					"sata_ports": null,
+					"usb_ports": null
 				}`)
 			})
-			It("should leave sata_ports nil without error", func() {
+			It("should set both fields to nil without error", func() {
 				Expect(*returnedErr).To(BeNil())
 				Expect(info.SATAPorts).To(BeNil())
+				Expect(info.USBPorts).To(BeNil())
 			})
 		})
 		Context("when sata_ports is a list of non-strings", func() {
@@ -173,6 +227,38 @@ var _ = Describe("virtual machines", func() {
 			It("should return an error", func() {
 				Expect(*returnedErr).ToNot(BeNil())
 			})
+		})
+	})
+	Context("json marshal round-trip of VirtualMachinesInfo ports", func() {
+		It("should marshal nil port slices to null", func() {
+			var info types.VirtualMachinesInfo
+			Expect(json.Unmarshal([]byte(`{"sata_ports": null, "usb_ports": null}`), &info)).To(Succeed())
+			Expect(info.SATAPorts).To(BeNil())
+			Expect(info.USBPorts).To(BeNil())
+
+			raw, err := json.Marshal(info)
+			Expect(err).To(BeNil())
+
+			var decoded map[string]json.RawMessage
+			Expect(json.Unmarshal(raw, &decoded)).To(Succeed())
+			Expect(string(decoded["sata_ports"])).To(Equal("null"))
+			Expect(string(decoded["usb_ports"])).To(Equal("null"))
+		})
+		It("should marshal non-nil empty port slices from {} to []", func() {
+			var info types.VirtualMachinesInfo
+			Expect(json.Unmarshal([]byte(`{"sata_ports": {}, "usb_ports": {}}`), &info)).To(Succeed())
+			Expect(info.SATAPorts).ToNot(BeNil())
+			Expect(info.SATAPorts).To(BeEmpty())
+			Expect(info.USBPorts).ToNot(BeNil())
+			Expect(info.USBPorts).To(BeEmpty())
+
+			raw, err := json.Marshal(info)
+			Expect(err).To(BeNil())
+
+			var decoded map[string]json.RawMessage
+			Expect(json.Unmarshal(raw, &decoded)).To(Succeed())
+			Expect(string(decoded["sata_ports"])).To(Equal("[]"))
+			Expect(string(decoded["usb_ports"])).To(Equal("[]"))
 		})
 	})
 	Context("json unmarshal of bind_usb_ports in the VirtualMachine object", func() {

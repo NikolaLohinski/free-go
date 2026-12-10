@@ -38,8 +38,8 @@ var _ = Describe("virtual machines", func() {
 	})
 	Context("getting virtual machine info", func() {
 		returnedInfo := new(types.VirtualMachinesInfo)
-		JustBeforeEach(func() {
-			*returnedInfo, *returnedErr = freeboxClient.GetVirtualMachineInfo(context.Background())
+		JustBeforeEach(func(ctx SpecContext) {
+			*returnedInfo, *returnedErr = freeboxClient.GetVirtualMachineInfo(ctx)
 		})
 		Context("default", func() {
 			BeforeEach(func() {
