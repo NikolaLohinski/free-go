@@ -34,7 +34,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			filename := uniqueTestName("upload") + ".txt"
 			content := []byte(filename + "\n")
 
-			writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
+			writer, shutdown, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
 
 			gomega.Expect(writeUpload(ctx, writer, content)).To(gomega.Succeed())
 
@@ -54,7 +54,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(tasks).To(gomega.ContainElement(gomega.HaveField("ID", identifier)))
 
-			gomega.Expect(closeUpload(ctx, writer, closeWriter)).To(gomega.Succeed())
+			gomega.Expect(shutdown(ctx)).To(gomega.Succeed())
 
 			info, err := fbClient.GetFileInfo(ctx, directory+"/"+filename)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -64,7 +64,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 		ginkgo.It("should cancel and delete an upload that has not been written yet", func(ctx ginkgo.SpecContext) {
 			filename := uniqueTestName("cancel") + ".txt"
 
-			writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(filename))
+			_, shutdown, identifier := startUpload(ctx, fbClient, directory, filename, len(filename))
 
 			gomega.Expect(fbClient.CancelUploadTask(ctx, identifier)).To(gomega.Succeed())
 
@@ -80,7 +80,7 @@ var _ = ginkgo.Describe("upload task scenarios", ginkgo.Label("mutating", "own-r
 			// Nothing was written: closing sends an upload_cancel on the
 			// websocket, which may legitimately report the task as already
 			// canceled; only the websocket teardown matters here.
-			_ = closeUpload(ctx, writer, closeWriter)
+			_ = shutdown(ctx)
 		})
 	})
 })

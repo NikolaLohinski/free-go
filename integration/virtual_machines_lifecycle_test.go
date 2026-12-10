@@ -184,6 +184,9 @@ func createVirtualMachine(ctx context.Context, fbClient client.Client, payload t
 
 	created, err := fbClient.CreateVirtualMachine(ctx, payload)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	// No identifier is unusable: every later call of the spec and the cleanup
+	// of the other machines key on it.
+	gomega.Expect(created.ID).ToNot(gomega.BeZero(), "the Freebox returned no virtual machine identifier")
 
 	return created
 }
@@ -204,7 +207,8 @@ func deferDeleteVirtualMachine(fbClient client.Client, diskPath types.Base64Path
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 		for _, machine := range machines {
-			if machine.DiskPath != diskPath || !isOwnTestName(machine.Name) {
+			// A machine without an identifier is never a delete target.
+			if machine.ID == 0 || machine.DiskPath != diskPath || !isOwnTestName(machine.Name) {
 				continue
 			}
 

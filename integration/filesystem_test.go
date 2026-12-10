@@ -222,7 +222,7 @@ const largeFileSize = 128 << 20
 func uploadZeroFile(ctx context.Context, fbClient client.Client, directory, filename string, size int) {
 	ginkgo.GinkgoHelper()
 
-	writer, closeWriter, _ := startUpload(ctx, fbClient, directory, filename, size)
+	writer, shutdown, _ := startUpload(ctx, fbClient, directory, filename, size)
 
 	chunk := make([]byte, 1<<20)
 	for remaining := size; remaining > 0; remaining -= len(chunk) {
@@ -230,9 +230,8 @@ func uploadZeroFile(ctx context.Context, fbClient client.Client, directory, file
 			chunk = chunk[:remaining]
 		}
 
-		_, err := writer.Write(chunk)
-		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		gomega.Expect(writeUpload(ctx, writer, chunk)).To(gomega.Succeed())
 	}
 
-	gomega.Expect(closeWriter()).To(gomega.Succeed())
+	gomega.Expect(shutdown(ctx)).To(gomega.Succeed())
 }

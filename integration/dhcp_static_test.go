@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -32,11 +33,11 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 		ginkgo.It("should create, read, update, list and delete a lease for a fake host", func(ctx ginkgo.SpecContext) {
 			mac := unusedLocallyAdministeredMAC(ctx, fbClient)
 			address := dhcpLeaseAddress(ctx, fbClient)
-			comment := uniqueTestName("dhcp")
+			comment, updatedComment := uniqueTestName("dhcp"), uniqueTestName("dhcp-updated")
 
 			// Registered before the lease is created: a create that fails
 			// after the Freebox stored the lease leaves nothing behind.
-			deferDeleteStaticLease(fbClient, mac, comment)
+			deferDeleteStaticLease(fbClient, mac, comment, updatedComment)
 
 			_, err := fbClient.CreateDHCPStaticLease(ctx, types.DHCPStaticLeasePayload{
 				Mac:     mac,
@@ -56,7 +57,6 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 				"Comment": gomega.Equal(comment),
 			}))
 
-			updatedComment := uniqueTestName("dhcp-updated")
 			_, err = fbClient.UpdateDHCPStaticLease(ctx, leaseID, types.DHCPStaticLeasePayload{
 				Comment: updatedComment,
 			})
@@ -82,24 +82,21 @@ var _ = ginkgo.Describe("dhcp static lease scenarios", ginkgo.Label("mutating", 
 	})
 })
 
-// deferDeleteStaticLease registers the deletion of the static leases this run
-// created for mac. Both the MAC and the free-go-e2e- comment are matched, so a
-// lease another host already had on that MAC is never deleted; the lease is
-// looked up again when the cleanup runs, so a failed create is a no-op and a
-// lease the spec already deleted is not an error.
-func deferDeleteStaticLease(fbClient client.Client, mac, comment string) {
+// deferDeleteStaticLease registers the deletion of the static leases this spec
+// created for mac: both the MAC and one of the exact comments it owns are
+// matched, so a lease another host already had on that MAC, or one created by
+// another spec of the same run, is never deleted. The leases are looked up
+// again when the cleanup runs, so a failed create is a no-op and a lease the
+// spec already deleted is not an error.
+func deferDeleteStaticLease(fbClient client.Client, mac string, comments ...string) {
 	ginkgo.GinkgoHelper()
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		if !isOwnTestName(comment) {
-			return
-		}
-
 		leases, err := fbClient.ListDHCPStaticLease(cleanupCtx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 		for _, lease := range leases {
-			if !strings.EqualFold(lease.Mac, mac) || !isOwnTestName(lease.Comment) {
+			if !strings.EqualFold(lease.Mac, mac) || !slices.Contains(comments, lease.Comment) {
 				continue
 			}
 

@@ -78,8 +78,14 @@ func createScratchDirectory(ctx context.Context, fbClient client.Client, suffix 
 	created, err := fbClient.CreateDirectory(ctx, root, name)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to create a scratch directory under %q", root))
 
-	// The API returns the path it stored, which is the one to remove.
-	directory = created
+	// Everything this spec does next, including the cleanup, targets the
+	// returned path, so it must be the directory that was asked for: another
+	// path would send the uploads, the disks and the removal elsewhere. The
+	// API returns the created path as is, so no other normalization is
+	// accepted; the known path stays the cleanup target when it differs.
+	gomega.Expect(created).To(gomega.Equal(directory), fmt.Sprintf(
+		"the Freebox returned %q for the scratch directory created as %q under %q", created, name, root,
+	))
 
 	return directory
 }
@@ -166,10 +172,12 @@ func waitForSuccessfulFileSystemTask(ctx context.Context, fbClient client.Client
 }
 
 // startUpload opens an upload of size bytes to directory/filename. Once the
-// spec is over, the writer is closed first if the spec did not close it
-// (which cancels an incomplete upload), then the upload task is deleted.
-// The returned close function must be used instead of writer.Close().
-func startUpload(ctx context.Context, fbClient client.Client, directory, filename string, size int) (io.Writer, func() error, int64) {
+// spec is over, the upload is shut down if the spec did not do it (which
+// cancels an incomplete upload), then the upload task is deleted. The returned
+// shutdown function must be used instead of writer.Close(): it is bounded and
+// runs only once, even when the cleanup runs while a stalled close is still in
+// flight.
+func startUpload(ctx context.Context, fbClient client.Client, directory, filename string, size int) (io.Writer, func(context.Context) error, int64) {
 	ginkgo.GinkgoHelper()
 
 	// Registered before the upload starts, so it also runs if FileUploadStart
@@ -187,28 +195,38 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-	closed := false
-	closeWriter := func() error {
-		closed = true
-
-		return writer.Close()
-	}
+	shutdown := onceShutdown(writer, writer.Close)
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 		// Deferred so the task is deleted even when the shutdown below stalls
 		// or fails.
 		defer deleteUploadTask(cleanupCtx, fbClient, identifier)
 
-		if closed {
-			return
-		}
-
 		// The upload may already be canceled server-side; only the
 		// websocket teardown matters here.
-		_ = closeUpload(cleanupCtx, writer, writer.Close)
+		_ = shutdown(cleanupCtx)
 	})
 
-	return writer, closeWriter, identifier
+	return writer, shutdown, identifier
+}
+
+// onceShutdown returns the single, bounded shutdown of an upload: the first
+// call closes it and later calls are no-ops. The shutdown is claimed on the
+// calling goroutine before the blocking close starts in another one, so a
+// cleanup running while a stalled close is still in flight never starts a
+// second one, and its state is only ever read and written by the caller.
+func onceShutdown(writer io.Writer, closeFn func() error) func(ctx context.Context) error {
+	claimed := false
+
+	return func(ctx context.Context) error {
+		if claimed {
+			return nil
+		}
+
+		claimed = true
+
+		return awaitUploadIO(ctx, writer, closeFn)
+	}
 }
 
 // deleteUploadTask deletes an upload task; a task the Freebox finalized by
@@ -274,14 +292,6 @@ func writeUpload(ctx context.Context, writer io.Writer, content []byte) error {
 	return nil
 }
 
-// closeUpload shuts an upload down and bounds how long a Freebox may take to
-// acknowledge the finalize or the cancel.
-func closeUpload(ctx context.Context, writer io.Writer, closeWriter func() error) error {
-	ginkgo.GinkgoHelper()
-
-	return awaitUploadIO(ctx, writer, closeWriter)
-}
-
 // deleteUploadLeftovers deletes every upload task for directory/filename and the
 // uploaded file directory/filename, if they still exist. filename is always
 // a unique free-go-e2e- name, so nothing else can match.
@@ -328,10 +338,10 @@ func deleteUploadLeftovers(ctx context.Context, fbClient client.Client, director
 func uploadFile(ctx context.Context, fbClient client.Client, directory, filename string, content []byte) int64 {
 	ginkgo.GinkgoHelper()
 
-	writer, closeWriter, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
+	writer, shutdown, identifier := startUpload(ctx, fbClient, directory, filename, len(content))
 
 	gomega.Expect(writeUpload(ctx, writer, content)).To(gomega.Succeed())
-	gomega.Expect(closeUpload(ctx, writer, closeWriter)).To(gomega.Succeed())
+	gomega.Expect(shutdown(ctx)).To(gomega.Succeed())
 
 	return identifier
 }
