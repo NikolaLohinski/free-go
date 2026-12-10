@@ -134,6 +134,35 @@ var _ = Describe("Events", func() {
 		Expect(wrappedOrigin.Code).To(Equal("wrapped_code"))
 		Expect(wrappedOrigin.Message).To(Equal("wrapped_msg"))
 
+		// Sentinel-only errors.Join allocates a fresh join and backing slice per
+		// subscriber so mutating one subscriber's Unwrap() slice cannot affect
+		// other subscribers or the emitter while preserving sentinel identity.
+		sentinelJoin := errors.Join(client.ErrPathNotFound, client.ErrTaskNotFound)
+		fake.EmitRawEvent(vmDesc, types.Event{Error: sentinelJoin})
+
+		var jEv1, jEv2 types.Event
+		Eventually(ch1).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&jEv1))
+		Eventually(ch2).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&jEv2))
+
+		Expect(errors.Is(jEv1.Error, client.ErrPathNotFound)).To(BeTrue())
+		Expect(errors.Is(jEv1.Error, client.ErrTaskNotFound)).To(BeTrue())
+		Expect(errors.Is(jEv2.Error, client.ErrPathNotFound)).To(BeTrue())
+		Expect(errors.Is(jEv2.Error, client.ErrTaskNotFound)).To(BeTrue())
+
+		type multiUnwrapper interface{ Unwrap() []error }
+		u1, ok := jEv1.Error.(multiUnwrapper)
+		Expect(ok).To(BeTrue())
+		u2, ok := jEv2.Error.(multiUnwrapper)
+		Expect(ok).To(BeTrue())
+		uOrig, ok := sentinelJoin.(multiUnwrapper)
+		Expect(ok).To(BeTrue())
+
+		u1.Unwrap()[0] = errors.New("mutated_join_entry")
+		Expect(errors.Is(jEv2.Error, client.ErrPathNotFound)).To(BeTrue())
+		Expect(u2.Unwrap()[0]).To(Equal(client.ErrPathNotFound))
+		Expect(errors.Is(sentinelJoin, client.ErrPathNotFound)).To(BeTrue())
+		Expect(uOrig.Unwrap()[0]).To(Equal(client.ErrPathNotFound))
+
 		cancel1()
 		cancel2()
 		expectEventChannelClosed(ctx, ch1)

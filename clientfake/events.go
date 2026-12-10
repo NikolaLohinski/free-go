@@ -334,10 +334,9 @@ func cloneErrorReflectSlice(val reflect.Value, visiting map[visitKey]struct{}) (
 	}
 
 	out := reflect.MakeSlice(val.Type(), val.Len(), val.Len())
-	elemChanged := false
 
 	for idx := range val.Len() {
-		clonedElem, changed, err := cloneErrorReflectValue(val.Index(idx), visiting)
+		clonedElem, _, err := cloneErrorReflectValue(val.Index(idx), visiting)
 		if err != nil {
 			return reflect.Value{}, false, err
 		}
@@ -345,13 +344,9 @@ func cloneErrorReflectSlice(val reflect.Value, visiting map[visitKey]struct{}) (
 		if clonedElem.IsValid() {
 			out.Index(idx).Set(clonedElem)
 		}
-
-		if changed {
-			elemChanged = true
-		}
 	}
 
-	return out, elemChanged, nil
+	return out, true, nil
 }
 
 func cloneErrorReflectMap(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, bool, error) {

@@ -231,12 +231,19 @@ func (f *Fake) writeFileAtLocked(
 }
 
 func (f *Fake) removePathLocked(key string) {
-	delete(f.fsEntries, key)
+	if key != "" {
+		delete(f.fsEntries, key)
+	}
+
 	delete(f.virtualDisks, key)
 
 	prefix := key + "/"
 
 	for existingKey := range f.fsEntries {
+		if existingKey == "" {
+			continue
+		}
+
 		if key == "" || strings.HasPrefix(existingKey, prefix) {
 			delete(f.fsEntries, existingKey)
 			delete(f.virtualDisks, existingKey)
@@ -482,15 +489,14 @@ func (f *Fake) CreateDirectory(ctx context.Context, parent, name string) (string
 	}
 
 	targetParentKey, _ := splitFSKey(targetKey)
-	if targetParentKey != "" {
-		parentEntry, ok := f.fsEntries[targetParentKey]
-		if !ok {
-			return "", client.ErrPathNotFound
-		}
 
-		if !parentEntry.isDir {
-			return "", client.ErrDestinationConflict
-		}
+	parentEntry, ok := f.fsEntries[targetParentKey]
+	if !ok {
+		return "", client.ErrPathNotFound
+	}
+
+	if !parentEntry.isDir {
+		return "", client.ErrDestinationConflict
 	}
 
 	if _, exists := f.fsEntries[targetKey]; exists {
@@ -506,8 +512,9 @@ func (f *Fake) CreateDirectory(ctx context.Context, parent, name string) (string
 	return goPath.Join(parent, name), nil
 }
 
-// RemoveFiles removes all specified files and directory subtrees (including
-// "/") and records a completed FileSystemTask.
+// RemoveFiles removes all specified files and directory subtrees (clearing all
+// descendants of "/" while preserving the constant root directory) and records
+// a completed FileSystemTask.
 func (f *Fake) RemoveFiles(ctx context.Context, paths []string) (types.FileSystemTask, error) {
 	if err := f.checkError(ctx, "RemoveFiles"); err != nil {
 		return types.FileSystemTask{}, err
@@ -713,6 +720,21 @@ func (f *Fake) executeTransferStepLocked(
 		return nil
 	}
 
+	if isPathOverlappingAny(step.dstKey, *writtenDestinations) {
+		return transferConflictError(move, "destination collides with another transfer in the same request")
+	}
+
+	f.applyTransferStepLocked(step, move, modTime, writtenDestinations)
+
+	return nil
+}
+
+func (f *Fake) applyTransferStepLocked(
+	step plannedTransfer,
+	move bool,
+	modTime uint64,
+	writtenDestinations *[]string,
+) {
 	if step.overwrite {
 		f.removePathLocked(step.dstKey)
 	}
@@ -724,8 +746,6 @@ func (f *Fake) executeTransferStepLocked(
 	if move {
 		f.removePathLocked(step.srcKey)
 	}
-
-	return nil
 }
 
 func (f *Fake) planConflictLocked(

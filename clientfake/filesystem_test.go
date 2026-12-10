@@ -428,12 +428,31 @@ var _ = Describe("Filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(f.Content)).To(Equal([]byte("keep-archive")))
 
-		// Removing "/" removes all descendants cleanly.
+		// Removing "/" clears all descendants (including virtual disks) while
+		// preserving the root directory so new top-level entries stay listable.
+		fake.SeedVirtualDisk("/Freebox/VMs/root-removed.qcow2", types.VirtualDiskInfo{
+			Type:        types.QCow2Disk,
+			VirtualSize: 4096,
+			ActualSize:  1024,
+		})
 		rmRoot, err := fake.RemoveFiles(ctx, []string{"/"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rmRoot.State).To(Equal(types.FileTaskStateDone))
 		_, err = fake.GetFileInfo(ctx, "/Freebox/rawarchive")
 		Expect(err).To(Equal(client.ErrPathNotFound))
+		_, err = fake.GetVirtualDiskInfo(ctx, "/Freebox/VMs/root-removed.qcow2")
+		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
+
+		createdTop, err := fake.CreateDirectory(ctx, "/", "new")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(createdTop).To(Equal("/new"))
+
+		var topNames []string
+		for info, listErr := range fake.ListFiles(ctx, "/") {
+			Expect(listErr).NotTo(HaveOccurred())
+			topNames = append(topNames, info.Name)
+		}
+		Expect(topNames).To(Equal([]string{"new"}))
 	})
 
 	It("handles overlapping multi-source MoveFiles and CopyFiles without panicking or clobbering results", func(ctx SpecContext) {
@@ -563,6 +582,55 @@ var _ = Describe("Filesystem", func() {
 		intact, err := fake.GetFile(ctx, "/Freebox/src2/sub/file.txt")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(intact.Content)).To(Equal([]byte("from-src2")))
+
+		// Same-basename parent + child pair under Overwrite rejects destination
+		// self-collision cleanly with atomic rollback for both CopyFiles and MoveFiles.
+		fake.SeedFile("/Freebox/same/same", []byte("child-same"), "text/plain")
+		fake.SeedDirectory("/Freebox/same-dst")
+
+		var copyCollideErr *client.APIError
+		_, err = fake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/same", "/Freebox/same/same"},
+			"/Freebox/same-dst",
+			types.FileCopyModeOverwrite,
+		)
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		Expect(errors.As(err, &copyCollideErr)).To(BeTrue())
+		Expect(copyCollideErr.Code).To(Equal("destination_conflict"))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/same-dst/same")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		sameOrig, err := fake.GetFile(ctx, "/Freebox/same/same")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(sameOrig.Content)).To(Equal([]byte("child-same")))
+
+		_, err = fake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/same/same", "/Freebox/same"},
+			"/Freebox/same-dst",
+			types.FileMoveModeOverwrite,
+		)
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/same-dst/same")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		sameStill, err := fake.GetFile(ctx, "/Freebox/same/same")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(sameStill.Content)).To(Equal([]byte("child-same")))
+
+		moveSameOrder, err := fake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/same", "/Freebox/same/same"},
+			"/Freebox/same-dst",
+			types.FileMoveModeOverwrite,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(moveSameOrder.State).To(Equal(types.FileTaskStateFailed))
+		Expect(moveSameOrder.Error).To(Equal(types.FileTaskErrorFileNotFound))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/same-dst/same")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		sameAfter, err := fake.GetFile(ctx, "/Freebox/same/same")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(sameAfter.Content)).To(Equal([]byte("child-same")))
 	})
 })
 

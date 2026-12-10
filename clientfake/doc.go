@@ -22,7 +22,7 @@
 //   - Synchronous task completion: Filesystem, download, and virtual disk
 //     tasks finish immediately rather than progressing through queued/running
 //     states.
-//   - Compound not-found errors: On UpdateDHCPStaticLease,
+//   - Compound not-found errors: On GetDHCPStaticLease, UpdateDHCPStaticLease,
 //     DeleteDHCPStaticLease, and GetVirtualDiskInfo, the fake returns compound
 //     errors wrapping both the client.Err* sentinel
 //     (ErrDHCPStaticLeaseNotFound / ErrPathNotFound) and the corresponding
