@@ -12,8 +12,7 @@ import (
 )
 
 var _ = Describe("Concurrency", func() {
-	It("handles concurrent reads, writes, ListFiles iterations, and event fan-out safely under -race", func() {
-		ctx := context.Background()
+	It("handles concurrent reads, writes, ListFiles iterations, and event fan-out safely under -race", func(ctx SpecContext) {
 		fake := clientfake.New()
 		fake.SeedDirectory("/Freebox/concurrent")
 

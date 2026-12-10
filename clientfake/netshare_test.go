@@ -1,8 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
-
 	"github.com/nikolalohinski/free-go/clientfake"
 	"github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -10,17 +8,13 @@ import (
 )
 
 var _ = Describe("Netshare (Samba and AFP)", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("gets, updates, and seeds Samba and AFP configurations", func() {
+	It("gets, updates, and seeds Samba and AFP configurations", func(ctx SpecContext) {
 		smb, err := fake.GetSambaConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(smb.FileShareEnabled).To(BeTrue())

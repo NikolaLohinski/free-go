@@ -22,13 +22,7 @@ func (stubHTTPClient) Do(*http.Request) (*http.Response, error) {
 }
 
 var _ = Describe("Fake core, options, auth, and error hooks", func() {
-	var ctx context.Context
-
-	BeforeEach(func() {
-		ctx = context.Background()
-	})
-
-	It("applies functional options and deterministic clock", func() {
+	It("applies functional options and deterministic clock", func(ctx SpecContext) {
 		fixedTime := time.Date(2025, 3, 15, 10, 30, 0, 0, time.UTC)
 		customVersion := types.APIVersion{
 			UID:        "custom-uid",
@@ -72,7 +66,7 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 		Expect(hookCalled).To(Equal([]string{"APIVersion", "GetSystemInfo", "Login", "GetFileInfo"}))
 	})
 
-	It("enforces app ID and private token during Authorize, Login, and Logout", func() {
+	It("enforces app ID and private token during Authorize, Login, and Logout", func(ctx SpecContext) {
 		fake := clientfake.New()
 
 		_, err := fake.Authorize(ctx, types.AuthorizationRequest{})
@@ -97,7 +91,7 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 		Expect(fake.Logout(ctx)).To(Succeed())
 	})
 
-	It("supports SeedAPIVersion, SeedPermissions, and SeedSystemInfo", func() {
+	It("supports SeedAPIVersion, SeedPermissions, and SeedSystemInfo", func(ctx SpecContext) {
 		fake := clientfake.New()
 
 		fake.SeedAPIVersion(types.APIVersion{UID: "seeded"})
@@ -118,7 +112,7 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 		Expect(s.Serial).To(Equal("SEEDED"))
 	})
 
-	It("applies error hook precedence, one-shot consumption, persistent errors, and ClearErrors", func() {
+	It("applies error hook precedence, one-shot consumption, persistent errors, and ClearErrors", func(ctx SpecContext) {
 		fake := clientfake.New()
 		hookErr := errors.New("global hook error")
 		onceErr := errors.New("one-shot error")

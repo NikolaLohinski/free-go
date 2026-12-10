@@ -1,8 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
-
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/clientfake"
 	"github.com/nikolalohinski/free-go/types"
@@ -11,17 +9,13 @@ import (
 )
 
 var _ = Describe("Profiles and Network Control", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("lists seeded profiles sorted by ID and manages network control rules", func() {
+	It("lists seeded profiles sorted by ID and manages network control rules", func(ctx SpecContext) {
 		fake.SeedProfile(types.Profile{ID: 2, Name: "Kids"})
 		fake.SeedProfile(types.Profile{ID: 1, Name: "Adults"})
 

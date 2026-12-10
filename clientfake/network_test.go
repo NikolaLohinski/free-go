@@ -1,7 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
 	"errors"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -12,17 +11,13 @@ import (
 )
 
 var _ = Describe("Network, DHCP, LAN, and port forwarding", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("supports port forwarding CRUD with LAN host enrichment and typed errors", func() {
+	It("supports port forwarding CRUD with LAN host enrichment and typed errors", func(ctx SpecContext) {
 		fake.SeedLanInterface("pub", types.LanInterfaceHost{
 			ID:          "ether-aa:bb:cc:dd:ee:01",
 			PrimaryName: "web-box",
@@ -88,7 +83,7 @@ var _ = Describe("Network, DHCP, LAN, and port forwarding", func() {
 		Expect(fake.DeletePortForwardingRule(ctx, 999)).To(Equal(client.ErrPortForwardingRuleNotFound))
 	})
 
-	It("supports DHCP static leases with case-insensitive MACs and compound not-found errors", func() {
+	It("supports DHCP static leases with case-insensitive MACs and compound not-found errors", func(ctx SpecContext) {
 		host, err := fake.CreateDHCPStaticLease(ctx, types.DHCPStaticLeasePayload{
 			Mac:      "aa:bb:cc:dd:ee:11",
 			IP:       "192.168.1.50",
@@ -146,7 +141,7 @@ var _ = Describe("Network, DHCP, LAN, and port forwarding", func() {
 		Expect(errors.Is(err, client.ErrDHCPStaticLeaseNotFound)).To(BeTrue())
 	})
 
-	It("supports LAN config and LAN browser operations", func() {
+	It("supports LAN config and LAN browser operations", func(ctx SpecContext) {
 		cfg, err := fake.GetLanConfig(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.IP).To(Equal("192.168.1.254"))

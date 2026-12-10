@@ -16,17 +16,13 @@ import (
 )
 
 var _ = Describe("Filesystem", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("manages directories, files, metadata, and typed errors", func() {
+	It("manages directories, files, metadata, and typed errors", func(ctx SpecContext) {
 		dirPath, err := fake.CreateDirectory(ctx, "/Freebox", "docs")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dirPath).To(Equal("/Freebox/docs"))
@@ -69,7 +65,7 @@ var _ = Describe("Filesystem", func() {
 			fake.SeedFile("/Freebox/list/sub/deep.txt", []byte("d"), "")
 		})
 
-		It("yields sorted direct children only", func() {
+		It("yields sorted direct children only", func(ctx SpecContext) {
 			var names []string
 			for info, err := range fake.ListFiles(ctx, "/Freebox/list") {
 				Expect(err).NotTo(HaveOccurred())
@@ -78,7 +74,7 @@ var _ = Describe("Filesystem", func() {
 			Expect(names).To(Equal([]string{"a.txt", "b.txt", "c.txt", "sub"}))
 		})
 
-		It("stops immediately on early break", func() {
+		It("stops immediately on early break", func(ctx SpecContext) {
 			var names []string
 			for info, err := range fake.ListFiles(ctx, "/Freebox/list") {
 				Expect(err).NotTo(HaveOccurred())
@@ -90,7 +86,7 @@ var _ = Describe("Filesystem", func() {
 			Expect(names).To(Equal([]string{"a.txt", "b.txt"}))
 		})
 
-		It("yields ErrPathNotFound once for missing or non-directory paths", func() {
+		It("yields ErrPathNotFound once for missing or non-directory paths", func(ctx SpecContext) {
 			for _, badPath := range []string{"/Freebox/nope", "/Freebox/list/a.txt"} {
 				var errs []error
 				for info, err := range fake.ListFiles(ctx, badPath) {
@@ -102,7 +98,7 @@ var _ = Describe("Filesystem", func() {
 			}
 		})
 
-		It("yields a context error on canceled context", func() {
+		It("yields a context error on canceled context", func(ctx SpecContext) {
 			canceledCtx, cancel := context.WithCancel(ctx)
 			cancel()
 
@@ -114,7 +110,7 @@ var _ = Describe("Filesystem", func() {
 			Expect(errors.Is(errs[0], context.Canceled)).To(BeTrue())
 		})
 
-		It("stops and yields a context error when canceled after the first yielded entry", func() {
+		It("stops and yields a context error when canceled after the first yielded entry", func(ctx SpecContext) {
 			iterCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
@@ -137,7 +133,7 @@ var _ = Describe("Filesystem", func() {
 			Expect(errors.Is(errs[0], context.Canceled)).To(BeTrue())
 		})
 
-		It("yields injected error hook failures", func() {
+		It("yields injected error hook failures", func(ctx SpecContext) {
 			injected := errors.New("list boom")
 			fake.SetMethodErrorOnce("ListFiles", injected)
 
@@ -148,7 +144,7 @@ var _ = Describe("Filesystem", func() {
 			Expect(errs).To(Equal([]error{injected}))
 		})
 
-		It("allows re-entrant Fake mutations inside the range loop without deadlocking", func() {
+		It("allows re-entrant Fake mutations inside the range loop without deadlocking", func(ctx SpecContext) {
 			var visited int
 			for info, err := range fake.ListFiles(ctx, "/Freebox/list") {
 				Expect(err).NotTo(HaveOccurred())
@@ -162,7 +158,7 @@ var _ = Describe("Filesystem", func() {
 		})
 	})
 
-	It("supports copy, move, remove, extract, and conflict modes", func() {
+	It("supports copy, move, remove, extract, and conflict modes", func(ctx SpecContext) {
 		now := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 		fake = clientfake.New(clientfake.WithClock(func() time.Time { return now }))
 
@@ -230,7 +226,7 @@ var _ = Describe("Filesystem", func() {
 		Expect(rmMissing.Error).To(Equal(types.FileTaskErrorFileNotFound))
 	})
 
-	It("computes hashes, honors SeedFileHashes across copy/move, clears on overwrite, and manages FS tasks", func() {
+	It("computes hashes, honors SeedFileHashes across copy/move, clears on overwrite, and manages FS tasks", func(ctx SpecContext) {
 		content := []byte("hash-me")
 		fake.SeedFile("/Freebox/file.bin", content, "application/octet-stream")
 

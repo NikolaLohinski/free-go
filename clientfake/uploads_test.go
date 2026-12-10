@@ -1,7 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
 	"io"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -12,17 +11,13 @@ import (
 )
 
 var _ = Describe("Uploads", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("streams uploads into the in-memory filesystem and enforces conflict and lifecycle rules", func() {
+	It("streams uploads into the in-memory filesystem and enforces conflict and lifecycle rules", func(ctx SpecContext) {
 		payload := []byte("uploaded content")
 		writer, taskID, err := fake.FileUploadStart(ctx, types.FileUploadStartActionInput{
 			Dirname:  types.Base64Path("/Freebox/uploads"),

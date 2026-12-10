@@ -13,17 +13,13 @@ import (
 )
 
 var _ = Describe("Virtual Machines", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("supports VM CRUD, capacity accounting, distributions, and power state events", func() {
+	It("supports VM CRUD, capacity accounting, distributions, and power state events", func(ctx SpecContext) {
 		dists, err := fake.GetVirtualMachineDistributions(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dists).To(HaveLen(2))
@@ -104,7 +100,7 @@ var _ = Describe("Virtual Machines", func() {
 		Eventually(evCh).Should(Receive(&ev))
 
 		cancel()
-		expectEventChannelClosed(evCh)
+		expectEventChannelClosed(ctx, evCh)
 
 		Expect(fake.DeleteVirtualMachine(ctx, vm.ID)).To(Succeed())
 		_, err = fake.GetVirtualMachine(ctx, vm.ID)

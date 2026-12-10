@@ -1,7 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 
@@ -13,17 +12,13 @@ import (
 )
 
 var _ = Describe("Downloads", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("gets, updates, and seeds download configuration", func() {
+	It("gets, updates, and seeds download configuration", func(ctx SpecContext) {
 		cfg, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.MaxDownloadingTasks).To(Equal(5))
@@ -41,7 +36,7 @@ var _ = Describe("Downloads", func() {
 		Expect(seeded.MaxDownloadingTasks).To(Equal(2))
 	})
 
-	It("deep-clones BlockList.Sources across seed, update, and get", func() {
+	It("deep-clones BlockList.Sources across seed, update, and get", func(ctx SpecContext) {
 		inputSources := []any{
 			map[string]any{
 				"url":  "https://example.com/list1.txt",
@@ -216,7 +211,7 @@ var _ = Describe("Downloads", func() {
 		Expect(fetchedShadowed.URLs).To(Equal([]string{"https://example.com/override.txt"}))
 	})
 
-	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func() {
+	It("validates requests, verifies seeded hashes, and distinguishes Delete vs Erase", func(ctx SpecContext) {
 		_, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
 			DownloadURLs: []string{"https://example.com/a", "https://example.com/b"},
 			Filename:     "single.bin",

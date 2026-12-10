@@ -19,8 +19,8 @@ var _ = Describe("Events", func() {
 		fake = clientfake.New()
 	})
 
-	It("fails immediately when context is already canceled", func() {
-		canceledCtx, cancel := context.WithCancel(context.Background())
+	It("fails immediately when context is already canceled", func(ctx SpecContext) {
+		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
 
 		ch, err := fake.ListenEvents(canceledCtx, nil)
@@ -29,22 +29,22 @@ var _ = Describe("Events", func() {
 		Expect(ch).To(BeNil())
 	})
 
-	It("respects ListenEvents error hooks", func() {
+	It("respects ListenEvents error hooks", func(ctx SpecContext) {
 		injected := errors.New("ws down")
 		fake.SetMethodErrorOnce("ListenEvents", injected)
 
-		ch, err := fake.ListenEvents(context.Background(), nil)
+		ch, err := fake.ListenEvents(ctx, nil)
 		Expect(err).To(MatchError(injected))
 		Expect(ch).To(BeNil())
 	})
 
-	It("filters, fans out, and closes channels cleanly on cancel without leaking goroutines", func() {
+	It("filters, fans out, and closes channels cleanly on cancel without leaking goroutines", func(ctx SpecContext) {
 		vmDesc := types.EventDescription{Source: types.EventSourceVM, Name: types.EventStateChanged}
 		diskDesc := types.EventDescription{Source: types.EventSourceVMDisk, Name: types.EventDiskTaskDone}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx1, cancel1 := context.WithCancel(ctx)
 		defer cancel1()
-		ctx2, cancel2 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(ctx)
 		defer cancel2()
 
 		beforeSub := gleak.Goroutines()
@@ -77,15 +77,15 @@ var _ = Describe("Events", func() {
 		cancel1()
 		cancel2()
 
-		expectEventChannelClosed(vmOnlyCh)
-		expectEventChannelClosed(allCh)
+		expectEventChannelClosed(ctx, vmOnlyCh)
+		expectEventChannelClosed(ctx, allCh)
 
 		fake.EmitRawEvent(vmDesc, types.Event{Error: errors.New("late")})
 	})
 
-	It("drops excess events without blocking when a subscriber's 64-slot buffer is full", func() {
+	It("drops excess events without blocking when a subscriber's 64-slot buffer is full", func(ctx SpecContext) {
 		vmDesc := types.EventDescription{Source: types.EventSourceVM, Name: types.EventStateChanged}
-		subCtx, cancel := context.WithCancel(context.Background())
+		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		ch, err := fake.ListenEvents(subCtx, []types.EventDescription{vmDesc})
@@ -140,6 +140,6 @@ var _ = Describe("Events", func() {
 		Consistently(ch, "20ms", "5ms").ShouldNot(Receive())
 
 		cancel()
-		expectEventChannelClosed(ch)
+		expectEventChannelClosed(ctx, ch)
 	})
 })

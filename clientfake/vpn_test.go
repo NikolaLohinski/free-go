@@ -1,7 +1,6 @@
 package clientfake_test
 
 import (
-	"context"
 	"errors"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -12,17 +11,13 @@ import (
 )
 
 var _ = Describe("VPN", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("manages built-in VPN server configs and preserves read-only fields", func() {
+	It("manages built-in VPN server configs and preserves read-only fields", func(ctx SpecContext) {
 		routed, err := fake.GetVPNServerConfig(ctx, types.VPNServerIDOpenVPNRouted)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(routed.Port).To(Equal(int64(1194)))
@@ -62,7 +57,7 @@ var _ = Describe("VPN", func() {
 		Expect(pptp.Enabled).To(BeTrue())
 	})
 
-	It("manages VPN users and generates deterministic .ovpn client configs", func() {
+	It("manages VPN users and generates deterministic .ovpn client configs", func(ctx SpecContext) {
 		created, err := fake.CreateVPNUser(ctx, types.VPNUserPayload{
 			Login:         "alice",
 			Password:      "super-secret",

@@ -1,6 +1,7 @@
 package clientfake_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -22,7 +23,7 @@ var _ = BeforeEach(func() {
 	}, gleak.Goroutines())
 })
 
-func expectEventChannelClosed(ch <-chan types.Event) {
+func expectEventChannelClosed(ctx context.Context, ch <-chan types.Event) {
 	GinkgoHelper()
 
 	Eventually(func() error {
@@ -36,5 +37,5 @@ func expectEventChannelClosed(ch <-chan types.Event) {
 		default:
 			return errors.New("event channel is still open")
 		}
-	}).Should(Succeed())
+	}).WithContext(ctx).Should(Succeed())
 }

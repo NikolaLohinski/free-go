@@ -13,17 +13,13 @@ import (
 )
 
 var _ = Describe("Virtual Disks", func() {
-	var (
-		ctx  context.Context
-		fake *clientfake.Fake
-	)
+	var fake *clientfake.Fake
 
 	BeforeEach(func() {
-		ctx = context.Background()
 		fake = clientfake.New()
 	})
 
-	It("creates, resizes with Freebox 1024B overhead, emits disk events, and returns typed errors", func() {
+	It("creates, resizes with Freebox 1024B overhead, emits disk events, and returns typed errors", func(ctx SpecContext) {
 		// Missing disk returns compound error matching both ErrPathNotFound and APIError{Code: DiskErrorNotFound}.
 		_, err := fake.GetVirtualDiskInfo(ctx, "/Freebox/VMs/missing.qcow2")
 		Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
@@ -101,7 +97,7 @@ var _ = Describe("Virtual Disks", func() {
 		Expect(resized.VirtualSize).To(Equal(int64(20_001_024)))
 
 		cancel()
-		expectEventChannelClosed(evCh)
+		expectEventChannelClosed(ctx, evCh)
 
 		// SeedVirtualDisk creates backing file too.
 		fake.SeedVirtualDisk("/Freebox/VMs/seeded.raw", types.VirtualDiskInfo{
