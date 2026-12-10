@@ -772,11 +772,39 @@ var _ = Describe("Filesystem", func() {
 		fake.SeedFile("/Freebox/dots/a..b", []byte("mid-dots"), "text/plain")
 		fake.SeedFile("/Freebox/dots/notes.txt", []byte("hello"), "text/plain")
 
-		// Seeding "." or ".." must be a no-op and must not clobber the parent directory.
+		// Seeding "." or ".." must be a no-op: neither clobbering existing directories
+		// nor creating normalized target directories or virtual disks at absent paths.
 		fake.SeedFile("/Freebox/dots/.", []byte("clobber-self"), "text/plain")
 		fake.SeedFile("/Freebox/dots/..", []byte("clobber-parent"), "text/plain")
 		fake.SeedDirectory("/Freebox/dots/.")
 		fake.SeedDirectory("/Freebox/dots/..")
+		fake.SeedDirectory("/Freebox/dots/ghost-dir/.")
+		fake.SeedDirectory("/Freebox/dots/ghost-parent/sub/..")
+		fake.SeedVirtualDisk("/Freebox/dots/ghost-disk/.", types.VirtualDiskInfo{
+			Type:        types.QCow2Disk,
+			VirtualSize: 4096,
+		})
+		fake.SeedVirtualDisk("/Freebox/dots/ghost-disk-parent/sub/..", types.VirtualDiskInfo{
+			Type:        types.QCow2Disk,
+			VirtualSize: 4096,
+		})
+
+		for _, absentPath := range []string{
+			"/Freebox/dots/ghost-dir",
+			"/Freebox/dots/ghost-parent",
+			"/Freebox/dots/ghost-disk",
+			"/Freebox/dots/ghost-disk-parent",
+		} {
+			_, err := fake.GetFileInfo(ctx, absentPath)
+			Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
+		}
+		for _, absentDisk := range []string{
+			"/Freebox/dots/ghost-disk",
+			"/Freebox/dots/ghost-disk-parent",
+		} {
+			_, err := fake.GetVirtualDiskInfo(ctx, absentDisk)
+			Expect(errors.Is(err, client.ErrPathNotFound)).To(BeTrue())
+		}
 
 		// Creating "." or ".." via CreateDirectory must be rejected with ErrDestinationConflict,
 		// while a real dot-prefixed directory succeeds and is listed.
