@@ -232,7 +232,7 @@ var _ = Describe("netshare", func() {
 							"success": true,
 							"result": {
 								"enabled": true,
-								"guest_allow": "none",
+								"guest_allow": true,
 								"server_type": "macpro",
 								"login_name": "afpuser"
 							}
@@ -244,7 +244,7 @@ var _ = Describe("netshare", func() {
 				Expect(*returnedErr).To(BeNil())
 				Expect(*returnedConfig).To(MatchFields(IgnoreExtras, Fields{
 					"Enabled":    BeTrue(),
-					"GuestAllow": Equal("none"),
+					"GuestAllow": BeTrue(),
 					"ServerType": Equal(types.NetshareAFPServerTypeMacPro),
 					"LoginName":  Equal("afpuser"),
 				}))
@@ -286,7 +286,7 @@ var _ = Describe("netshare", func() {
 			*payload = types.AFPConfigurationPayload{
 				AFPConfiguration: types.AFPConfiguration{
 					Enabled:    true,
-					GuestAllow: "none",
+					GuestAllow: false,
 					ServerType: types.NetshareAFPServerTypeMacBook,
 					LoginName:  "afpuser",
 				},
@@ -305,7 +305,7 @@ var _ = Describe("netshare", func() {
 						verifyAuth(*sessionToken),
 						ghttp.VerifyJSON(`{
 							"enabled": true,
-							"guest_allow": "none",
+							"guest_allow": false,
 							"server_type": "macbook",
 							"login_name": "afpuser",
 							"login_password": "afppass"
@@ -314,7 +314,7 @@ var _ = Describe("netshare", func() {
 							"success": true,
 							"result": {
 								"enabled": true,
-								"guest_allow": "none",
+								"guest_allow": false,
 								"server_type": "macbook",
 								"login_name": "afpuser"
 							}
@@ -326,7 +326,7 @@ var _ = Describe("netshare", func() {
 				Expect(*returnedErr).To(BeNil())
 				Expect(*returnedConfig).To(MatchFields(IgnoreExtras, Fields{
 					"Enabled":    BeTrue(),
-					"GuestAllow": Equal("none"),
+					"GuestAllow": BeFalse(),
 					"ServerType": Equal(types.NetshareAFPServerTypeMacBook),
 					"LoginName":  Equal("afpuser"),
 				}))
