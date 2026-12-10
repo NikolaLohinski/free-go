@@ -133,8 +133,17 @@ func deferDeleteDownloadTask(fbClient client.Client, directory, filename string)
 		tasks, err := fbClient.ListDownloadTasks(cleanupCtx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
+		var unidentified []string
+
 		for _, task := range tasks {
-			if task.ID == 0 || task.Name != filename || string(task.DownloadDirectory) != directory {
+			if task.Name != filename || string(task.DownloadDirectory) != directory {
+				continue
+			}
+
+			// A task without an identifier is never a delete target.
+			if task.ID == 0 {
+				unidentified = append(unidentified, missingIdentifier("download task", filename))
+
 				continue
 			}
 
@@ -144,6 +153,8 @@ func deferDeleteDownloadTask(fbClient client.Client, directory, filename string)
 			}
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete download task %d of %q", task.ID, filename))
 		}
+
+		gomega.Expect(unidentified).To(gomega.BeEmpty(), "failed to clean up the download tasks of this spec")
 	})
 }
 

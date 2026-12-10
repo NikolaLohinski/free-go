@@ -95,8 +95,20 @@ func deferDeleteStaticLease(fbClient client.Client, mac string, comments ...stri
 		leases, err := fbClient.ListDHCPStaticLease(cleanupCtx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
+		var unidentified []string
+
 		for _, lease := range leases {
 			if !strings.EqualFold(lease.Mac, mac) || !slices.Contains(comments, lease.Comment) {
+				continue
+			}
+
+			// Deleting with no identifier would target every static lease of
+			// the Freebox rather than this one.
+			if lease.ID == "" {
+				unidentified = append(unidentified, fmt.Sprintf(
+					"the Freebox returned no identifier for the static lease of %q with comment %q, which cannot be deleted", lease.Mac, lease.Comment,
+				))
+
 				continue
 			}
 
@@ -106,6 +118,8 @@ func deferDeleteStaticLease(fbClient client.Client, mac string, comments ...stri
 			}
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to delete static lease %q", lease.ID))
 		}
+
+		gomega.Expect(unidentified).To(gomega.BeEmpty(), "failed to clean up the static leases of this spec")
 	})
 }
 

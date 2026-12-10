@@ -206,14 +206,24 @@ func deferDeleteVirtualMachine(fbClient client.Client, diskPath types.Base64Path
 		machines, err := fbClient.ListVirtualMachines(cleanupCtx)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
+		var unidentified []string
+
 		for _, machine := range machines {
+			if machine.DiskPath != diskPath || !isOwnTestName(machine.Name) {
+				continue
+			}
+
 			// A machine without an identifier is never a delete target.
-			if machine.ID == 0 || machine.DiskPath != diskPath || !isOwnTestName(machine.Name) {
+			if machine.ID == 0 {
+				unidentified = append(unidentified, missingIdentifier("virtual machine", machine.Name))
+
 				continue
 			}
 
 			deleteVirtualMachine(cleanupCtx, fbClient, machine.ID)
 		}
+
+		gomega.Expect(unidentified).To(gomega.BeEmpty(), "failed to clean up the virtual machines of this spec")
 	})
 }
 
@@ -223,6 +233,8 @@ func runVirtualDiskTask(ctx context.Context, fbClient client.Client, identifier 
 	ginkgo.GinkgoHelper()
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
+		gomega.Expect(identifier).ToNot(gomega.BeZero(), "cannot delete a virtual disk task without an identifier: the Freebox returned none")
+
 		err := fbClient.DeleteVirtualDiskTask(cleanupCtx, identifier)
 		if err == nil {
 			return

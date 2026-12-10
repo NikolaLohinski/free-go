@@ -61,6 +61,14 @@ func isOwnTestName(name string) bool {
 	return strings.HasPrefix(name, testRunPrefix)
 }
 
+// missingIdentifier describes a resource the Freebox did not identify, which
+// cannot be deleted: an empty identifier turns the DELETE of that resource into
+// a request on its whole collection. Cleanups record it and keep going, so one
+// such resource does not hide the others.
+func missingIdentifier(kind, identity string) string {
+	return fmt.Sprintf("the Freebox returned no identifier for the %s %q, which cannot be deleted", kind, identity)
+}
+
 // createScratchDirectory creates a uniquely named directory under the
 // configured root and removes it (and everything created inside it) once the
 // current spec is over.
@@ -99,6 +107,10 @@ func removeScratchDirectory(ctx context.Context, fbClient client.Client, directo
 		return
 	}
 
+	if directory == "" {
+		ginkgo.Fail("cannot remove a scratch directory without a path: the Freebox returned none", 1)
+	}
+
 	_, err := fbClient.GetFileInfo(ctx, directory)
 	if errors.Is(err, client.ErrPathNotFound) {
 		return
@@ -129,6 +141,8 @@ func deferDeleteFileSystemTask(fbClient client.Client, identifier int64) {
 // the spec is not an error.
 func deleteFileSystemTask(ctx context.Context, fbClient client.Client, identifier int64) {
 	ginkgo.GinkgoHelper()
+
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "cannot delete a filesystem task without an identifier: the Freebox returned none")
 
 	err := fbClient.DeleteFileSystemTask(ctx, identifier)
 	if err == nil {
@@ -194,6 +208,7 @@ func startUpload(ctx context.Context, fbClient client.Client, directory, filenam
 		Size:     size,
 	})
 	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no upload task identifier")
 
 	shutdown := onceShutdown(writer, writer.Close)
 
@@ -233,6 +248,8 @@ func onceShutdown(writer io.Writer, closeFn func() error) func(ctx context.Conte
 // itself or the spec already deleted is not an error.
 func deleteUploadTask(ctx context.Context, fbClient client.Client, identifier int64) {
 	ginkgo.GinkgoHelper()
+
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "cannot delete an upload task without an identifier: the Freebox returned none")
 
 	err := fbClient.DeleteUploadTask(ctx, identifier)
 	if errors.Is(err, client.ErrTaskNotFound) {
