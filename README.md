@@ -328,6 +328,7 @@ To run the integration tests, you will first need the following environment vari
 * `FREEBOX_VERSION`: API version of the freebox you want to run against. For example `v10` ;
 * `FREEBOX_APP_ID`: The ID of the application you created to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
 * `FREEBOX_TOKEN`: The private token to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
+* `FREEBOX_ROOT` *(optional)*: Root disk name used for filesystem and VM disk tests (defaults to `Freebox`) ;
 
 Then, you should be able to run:
 
