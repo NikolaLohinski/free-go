@@ -834,11 +834,14 @@ func (f *Fake) transferFiles(
 }
 
 // validateMultiSourceCollisionsLocked detects overlapping resolved destinations
-// before staging any step so an earlier parent move cannot remove a
-// same-basename child and mask a destination conflict as FileTaskErrorFileNotFound.
+// among steps that will actually write before staging any step, so an earlier
+// parent move cannot remove a same-basename child and mask a destination
+// conflict as FileTaskErrorFileNotFound, while sources skipped by Recent mode
+// (not newer than the existing destination) do not cause false conflicts.
 //
 // Note: exact Freebox firmware responses for overlapping multi-source requests
-// are unverified against a real device.
+// are unverified against a real device; client/filesystem.go maps
+// destination_conflict on fs/mv/ and returns fs/cp/ errors wrapped.
 func (f *Fake) validateMultiSourceCollisionsLocked(
 	sources []string,
 	rawDstKey, mode string,
@@ -851,7 +854,6 @@ func (f *Fake) validateMultiSourceCollisionsLocked(
 	}
 
 	resolved := make([]string, 0, len(sources))
-	resolvedModTimes := make([]uint64, 0, len(sources))
 
 	for _, src := range sources {
 		srcKey := normalizeFSKey(src)
@@ -862,37 +864,32 @@ func (f *Fake) validateMultiSourceCollisionsLocked(
 		}
 
 		dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, true)
-		if hasDestinationCollision(dstKey, srcEntry.modTime, mode, resolved, resolvedModTimes) {
+		if srcKey == dstKey || isNestedTransfer(srcKey, dstKey) {
+			return nil
+		}
+
+		if f.willSkipTransferLocked(srcEntry, dstKey, mode) {
+			continue
+		}
+
+		if isPathOverlappingAny(dstKey, resolved) {
 			return transferConflictError(move, "destination collides with another transfer in the same request")
 		}
 
 		resolved = append(resolved, dstKey)
-		resolvedModTimes = append(resolvedModTimes, srcEntry.modTime)
 	}
 
 	return nil
 }
 
-func hasDestinationCollision(
-	dstKey string,
-	modTime uint64,
-	mode string,
-	resolved []string,
-	resolvedModTimes []uint64,
-) bool {
-	for idx, prior := range resolved {
-		if !isPathOverlappingAny(dstKey, []string{prior}) {
-			continue
-		}
-
-		if mode == string(types.FileCopyModeRecent) && dstKey == prior && modTime <= resolvedModTimes[idx] {
-			continue
-		}
-
-		return true
+func (f *Fake) willSkipTransferLocked(srcEntry *fsEntry, dstKey, mode string) bool {
+	if mode != string(types.FileCopyModeRecent) {
+		return false
 	}
 
-	return false
+	existing, exists := f.fsEntries[dstKey]
+
+	return exists && srcEntry.modTime <= existing.modTime
 }
 
 func (f *Fake) snapshotFSStateLocked() func() {

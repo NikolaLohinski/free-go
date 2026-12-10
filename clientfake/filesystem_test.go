@@ -632,6 +632,98 @@ var _ = Describe("Filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(sameAfter.Content)).To(Equal([]byte("child-same")))
 	})
+
+	It("handles multi-source Recent mode based on which sources actually write", func(ctx SpecContext) {
+		now := time.Unix(10, 0).UTC()
+		recentFake := clientfake.New(clientfake.WithClock(func() time.Time { return now }))
+
+		// Destination mtime (20) sits between older source (10) and newer source (30).
+		recentFake.SeedFile("/Freebox/recent-a/shared.txt", []byte("older-a"), "text/plain")
+		now = time.Unix(20, 0).UTC()
+		recentFake.SeedFile("/Freebox/recent-dst/shared.txt", []byte("existing-dst"), "text/plain")
+		now = time.Unix(30, 0).UTC()
+		recentFake.SeedFile("/Freebox/recent-b/shared.txt", []byte("newer-b"), "text/plain")
+
+		task, err := recentFake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/recent-a/shared.txt", "/Freebox/recent-b/shared.txt"},
+			"/Freebox/recent-dst",
+			types.FileMoveModeRecent,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(task.State).To(Equal(types.FileTaskStateDone))
+
+		dstFile, err := recentFake.GetFile(ctx, "/Freebox/recent-dst/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(dstFile.Content)).To(Equal([]byte("newer-b")))
+
+		olderStill, err := recentFake.GetFile(ctx, "/Freebox/recent-a/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(olderStill.Content)).To(Equal([]byte("older-a")))
+		_, err = recentFake.GetFileInfo(ctx, "/Freebox/recent-b/shared.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// Both sources older than the existing destination -> nothing written, no conflict.
+		now = time.Unix(10, 0).UTC()
+		recentFake.SeedFile("/Freebox/old-a/shared.txt", []byte("old-a"), "text/plain")
+		now = time.Unix(15, 0).UTC()
+		recentFake.SeedFile("/Freebox/old-b/shared.txt", []byte("old-b"), "text/plain")
+		now = time.Unix(20, 0).UTC()
+		recentFake.SeedFile("/Freebox/old-dst/shared.txt", []byte("keep-dst"), "text/plain")
+
+		noWriteTask, err := recentFake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/old-a/shared.txt", "/Freebox/old-b/shared.txt"},
+			"/Freebox/old-dst",
+			types.FileMoveModeRecent,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(noWriteTask.State).To(Equal(types.FileTaskStateDone))
+
+		keptDst, err := recentFake.GetFile(ctx, "/Freebox/old-dst/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(keptDst.Content)).To(Equal([]byte("keep-dst")))
+		_, err = recentFake.GetFileInfo(ctx, "/Freebox/old-a/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = recentFake.GetFileInfo(ctx, "/Freebox/old-b/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+
+		// Both sources newer than the existing destination -> real multi-write overlap conflict.
+		now = time.Unix(20, 0).UTC()
+		recentFake.SeedFile("/Freebox/new-dst/shared.txt", []byte("base-dst"), "text/plain")
+		now = time.Unix(25, 0).UTC()
+		recentFake.SeedFile("/Freebox/new-a/shared.txt", []byte("new-a"), "text/plain")
+		now = time.Unix(30, 0).UTC()
+		recentFake.SeedFile("/Freebox/new-b/shared.txt", []byte("new-b"), "text/plain")
+
+		_, err = recentFake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/new-a/shared.txt", "/Freebox/new-b/shared.txt"},
+			"/Freebox/new-dst",
+			types.FileMoveModeRecent,
+		)
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+
+		_, err = recentFake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/new-a/shared.txt", "/Freebox/new-b/shared.txt"},
+			"/Freebox/new-dst",
+			types.FileCopyModeRecent,
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		var copyErr *client.APIError
+		Expect(errors.As(err, &copyErr)).To(BeTrue())
+		Expect(copyErr.Code).To(Equal("destination_conflict"))
+
+		baseDst, err := recentFake.GetFile(ctx, "/Freebox/new-dst/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(baseDst.Content)).To(Equal([]byte("base-dst")))
+		_, err = recentFake.GetFileInfo(ctx, "/Freebox/new-a/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = recentFake.GetFileInfo(ctx, "/Freebox/new-b/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+	})
 })
 
 type cancelOnErrCallContext struct {
