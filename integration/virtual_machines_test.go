@@ -61,7 +61,7 @@ var _ = Describe("virtual machines", Ordered, func() {
 		}
 	})
 	Context("full lifecycle for a virtual machine", func() {
-		It("should not return an error nor unexpected responses", func() {
+		It("should not return an error nor unexpected responses", func(ctx SpecContext) {
 			// Registered first so it runs after the event listener teardown below.
 			expectNoLeakedGoroutines()
 
@@ -76,7 +76,8 @@ var _ = Describe("virtual machines", Ordered, func() {
 			})
 			Expect(err).To(BeNil())
 
-			// register for state change, and stop listening once the spec is over;
+			// register for state change, and stop listening once the spec is over
+			// (the spec context is canceled as soon as the spec returns);
 			// like the events spec, a stalled registration fails after a timeout
 			// instead of hanging the spec
 			type listenResult struct {
@@ -93,11 +94,11 @@ var _ = Describe("virtual machines", Ordered, func() {
 			)
 			// Registered before waiting for the registration, so it also owns a
 			// result that arrives after the wait below timed out.
-			DeferCleanup(func() {
+			DeferCleanup(func(cleanupCtx SpecContext) {
 				stopListening()
 				if !received {
 					var late listenResult
-					Eventually(listenCh, "10s").Should(Receive(&late))
+					Eventually(listenCh, "10s").WithContext(cleanupCtx).Should(Receive(&late))
 					eventStream = late.stream
 				}
 				if eventStream == nil {
@@ -122,7 +123,7 @@ var _ = Describe("virtual machines", Ordered, func() {
 							StopTrying("received an unexpected event error").Wrap(event.Error).Now()
 						}
 					}
-				}, "10s").Should(Succeed())
+				}, "10s").WithContext(cleanupCtx).Should(Succeed())
 			})
 			go func() {
 				defer GinkgoRecover()
