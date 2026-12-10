@@ -101,15 +101,18 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 
 	ginkgo.Context("copying, moving and removing files", func() {
 		ginkgo.It("should copy then move the file into new directories and remove the copy", func(ctx ginkgo.SpecContext) {
+			// Both child paths are computed up front and checked against what
+			// the Freebox returns, so the copy, the move and the removal all
+			// target a path this spec created.
 			copyDirectoryName := uniqueTestName("copy")
-			copyDirectory, err := fbClient.CreateDirectory(ctx, directory, copyDirectoryName)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			copyDirectory := createChildDirectory(ctx, fbClient, directory, copyDirectoryName)
+			copiedPath := copyDirectory + "/" + filename
 
-			_, err = fbClient.CreateDirectory(ctx, directory, copyDirectoryName)
+			_, err := fbClient.CreateDirectory(ctx, directory, copyDirectoryName)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrDestinationConflict))
 
-			moveDirectory, err := fbClient.CreateDirectory(ctx, directory, uniqueTestName("move"))
-			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			moveDirectory := createChildDirectory(ctx, fbClient, directory, uniqueTestName("move"))
+			movedPath := moveDirectory + "/" + filename
 
 			copyTask, err := fbClient.CopyFiles(ctx, []string{filePath}, copyDirectory, types.FileCopyModeOverwrite)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
@@ -118,7 +121,7 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 			gomega.Expect(copyTask.Type).To(gomega.Equal(types.FileTaskTypeCopy))
 			waitForSuccessfulFileSystemTask(ctx, fbClient, copyTask.ID)
 
-			copied, err := fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
+			copied, err := fbClient.GetFileInfo(ctx, copiedPath)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			gomega.Expect(copied.SizeBytes).To(gomega.BeEquivalentTo(len(content)))
 
@@ -132,17 +135,17 @@ var _ = ginkgo.Describe("filesystem scenarios", ginkgo.Label("mutating", "own-re
 			_, err = fbClient.GetFileInfo(ctx, filePath)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
 
-			_, err = fbClient.GetFileInfo(ctx, moveDirectory+"/"+filename)
+			_, err = fbClient.GetFileInfo(ctx, movedPath)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			removeTask, err := fbClient.RemoveFiles(ctx, []string{copyDirectory + "/" + filename})
+			removeTask, err := fbClient.RemoveFiles(ctx, []string{copiedPath})
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 			deferDeleteFileSystemTask(fbClient, removeTask.ID)
 
 			gomega.Expect(removeTask.Type).To(gomega.Equal(types.FileTaskTypeRemove))
 			waitForSuccessfulFileSystemTask(ctx, fbClient, removeTask.ID)
 
-			_, err = fbClient.GetFileInfo(ctx, copyDirectory+"/"+filename)
+			_, err = fbClient.GetFileInfo(ctx, copiedPath)
 			gomega.Expect(err).To(gomega.MatchError(client.ErrPathNotFound))
 		})
 	})

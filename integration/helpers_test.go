@@ -98,6 +98,25 @@ func createScratchDirectory(ctx context.Context, fbClient client.Client, suffix 
 	return directory
 }
 
+// createChildDirectory creates name under parent and returns the path of the
+// directory, asserting the Freebox returned exactly that path: the spec copies,
+// moves and removes files under it, so another path would steer those writes
+// outside the scratch tree this run owns.
+func createChildDirectory(ctx context.Context, fbClient client.Client, parent, name string) string {
+	ginkgo.GinkgoHelper()
+
+	directory := parent + "/" + name
+
+	created, err := fbClient.CreateDirectory(ctx, parent, name)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), fmt.Sprintf("failed to create %q under %q", name, parent))
+
+	gomega.Expect(created).To(gomega.Equal(directory), fmt.Sprintf(
+		"the Freebox returned %q for the directory created as %q under %q", created, name, parent,
+	))
+
+	return directory
+}
+
 // removeScratchDirectory removes a scratch directory this run created, unless it
 // is already gone. The prefix check also rejects an empty path, whose base is
 // ".", so no request is ever built from one.
@@ -128,6 +147,11 @@ func removeScratchDirectory(ctx context.Context, fbClient client.Client, directo
 // it right after the task is created, before any assertion on it.
 func deferDeleteFileSystemTask(fbClient client.Client, identifier int64) {
 	ginkgo.GinkgoHelper()
+
+	// Asserted here, before the cleanup is registered and before the caller
+	// first reads or updates the task: an identifier the Freebox did not
+	// return would send every one of those requests to task 0.
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no filesystem task identifier")
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
 		deleteFileSystemTask(cleanupCtx, fbClient, identifier)

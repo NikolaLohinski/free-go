@@ -233,7 +233,11 @@ func runVirtualDiskTask(ctx context.Context, fbClient client.Client, identifier 
 	ginkgo.GinkgoHelper()
 
 	ginkgo.DeferCleanup(func(cleanupCtx ginkgo.SpecContext) {
-		gomega.Expect(identifier).ToNot(gomega.BeZero(), "cannot delete a virtual disk task without an identifier: the Freebox returned none")
+		// The spec fails below when the Freebox identified no task, so there is
+		// nothing to delete here.
+		if identifier == 0 {
+			return
+		}
 
 		err := fbClient.DeleteVirtualDiskTask(cleanupCtx, identifier)
 		if err == nil {
@@ -243,6 +247,10 @@ func runVirtualDiskTask(ctx context.Context, fbClient client.Client, identifier 
 		_, getErr := fbClient.GetVirtualDiskTask(cleanupCtx, identifier)
 		gomega.Expect(getErr).To(gomega.MatchError(client.ErrTaskNotFound), fmt.Sprintf("failed to delete virtual disk task %d: %v", identifier, err))
 	})
+
+	// Asserted after the cleanup and before the first read: an identifier the
+	// Freebox did not return would poll, then delete, task 0.
+	gomega.Expect(identifier).ToNot(gomega.BeZero(), "the Freebox returned no virtual disk task identifier")
 
 	gomega.Eventually(func(g gomega.Gomega) types.VirtualMachineDiskTask {
 		task, err := fbClient.GetVirtualDiskTask(ctx, identifier)
