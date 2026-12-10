@@ -63,6 +63,10 @@ type Client interface {
 	ResizeVirtualDisk(ctx context.Context, payload types.VirtualDisksResizePayload) (result int64, err error)
 	DeleteVirtualDiskTask(ctx context.Context, identifier int64) error
 	// websocket
+	// ListenEvents registers for the given events and returns the stream of their notifications.
+	// The caller must keep draining the stream until it closes: the stream is buffered, and a
+	// consumer that stops draining stops the listener from reading, which keeps the listener and its
+	// websocket open and loses the notifications that follow. Cancel ctx, then drain, to release them.
 	ListenEvents(ctx context.Context, events []types.EventDescription) (chan types.Event, error)
 	// filesystem
 	GetFileInfo(ctx context.Context, path string) (types.FileInfo, error)

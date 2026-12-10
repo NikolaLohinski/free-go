@@ -60,6 +60,28 @@ func main() {
 
 For details on how to use this client, please refer to the `Client` interface in [`client/client.go`](./client/client.go).
 
+### Listing files
+
+`ListFiles(ctx, path)` returns an `iter.Seq2[types.FileInfo, error]` and walks the listing page by page:
+
+```go
+for file, err := range freebox.ListFiles(ctx, "/Disque/Downloads") {
+    if err != nil {
+        panic(err)
+    }
+
+    fmt.Println(file.Name)
+}
+```
+
+Since API v15 the `fs/ls/{path}` result is a paginated object, `{"entries": [...], "cursor": "..."}`, where the cursor is an opaque continuation value. The iterator requests the pages at the Freebox default page size, passing each cursor back, until a page comes back without one: an absent, empty or JSON `null` cursor all mean the listing is complete. There is no `limit` or filter parameter. Breaking out of the loop stops the requests, and the first error, such as `ErrPathNotFound`, is yielded once before the iteration ends.
+
+The bare array `fs/ls/{path}` returns on API v10, such as `[{"name": "file.txt", ...}]`, is not supported: the iterator expects the v15+ object.
+
+### Listening for events
+
+`ListenEvents` returns a buffered stream of notifications. Keep draining it until it closes: a consumer that stops draining stops the listener from reading its websocket, which keeps the listener and its socket open and loses the notifications that follow. Cancel the context, then drain the stream to its end, to release both.
+
 ## Generating credentials
 
 At the time of this writing, generating credentials can only be done via the Freebox API. Please see [the documentation of this `terraform` provider](https://nikolalohinski.github.io/terraform-provider-freebox/provider.html#generating-credentials) which leverages `free-go` to provide a simple CLI to interact with the API and generate tokens.
@@ -342,13 +364,17 @@ New specs that write to the Freebox carry the `mutating` label plus one of:
 * `own-resources`: create and remove their own `free-go-e2e-` resources. Run them alone with `ginkgo -tags=integration --label-filter='own-resources' ./integration` ;
 * `global-config`: serial round-trips of Freebox-wide settings that restore the original values. Run them alone with `ginkgo -tags=integration --label-filter='global-config' ./integration`.
 
-These labeled specs are skipped unless `FREEBOX_E2E_ALLOW_WRITES=true` is set.
+A run is meant to select positively what it may do: the read-only specs by their label, and these writes only once `FREEBOX_E2E_ALLOW_WRITES=true` is set and their labels are selected explicitly. Nothing relies on excluding writes from an otherwise unfiltered run.
 
 Some writes stay skipped unless explicitly enabled:
 * `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
 * `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
 * `FREEBOX_E2E_DOWNLOAD_NO_SAVED_NNTP_PASSWORD=true`: no NNTP (news) password is saved, required by the download configuration round-trip ;
-* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the device-wide upload task cleanup and by the VPN user update spec, which reserves an address of the live VPN client pool.
+* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the VPN user update spec, which reserves an address of the live VPN client pool.
+
+Known gaps in the cleanup of a real device:
+* the suite removes the upload task of each upload it starts, and only that one: it does not remove upload tasks device-wide, which would also remove tasks it did not create ;
+* the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind after the specs are over.
 
 ## About
 

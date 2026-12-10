@@ -80,6 +80,10 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 	go func() {
 		var finalErr error
 
+		// This goroutine only returns once the caller drains the stream: each
+		// send below blocks while the channel buffer is full, so a consumer
+		// that stops draining keeps the listener and its socket open, and
+		// misses the notifications that follow, until it drains to the end.
 		defer func() {
 			if finalErr != nil {
 				channel <- types.Event{
@@ -116,6 +120,8 @@ func (c *client) ListenEvents(ctx context.Context, events []types.EventDescripti
 
 				return
 			}
+			// Blocks while the stream buffer is full: the caller must keep
+			// draining it, or the listener stops reading the socket below.
 			channel <- types.Event{
 				Notification: *eventPayload,
 			}

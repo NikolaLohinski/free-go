@@ -309,8 +309,11 @@ var _ = Describe("events", func() {
 })
 
 // These specs call ListenEvents from the It with a context derived from its
-// spec context, which stays alive for the whole It, and cancel it mid-registration.
-var _ = Describe("events registration cancellation", func() {
+// spec context, which stays alive for the whole It, so that it can be canceled
+// mid-registration or mid-stream. Every server-side read is bounded by a
+// deadline, so a missing frame or a missing close fails the spec instead of
+// hanging it.
+var _ = Describe("events listener lifecycle", func() {
 	var (
 		freeboxClient client.Client
 		server        *ghttp.Server
@@ -364,6 +367,83 @@ var _ = Describe("events registration cancellation", func() {
 			var netErr net.Error
 			Expect(errors.As(readErr, &netErr) && netErr.Timeout()).To(BeFalse(), "the server should see the client close the connection, not its read deadline: %v", readErr)
 			Expect(readErr).To(HaveOccurred())
+		})
+	})
+	Context("when the consumer stops draining the stream", func() {
+		const (
+			// streamTimeout bounds every wait of this spec.
+			streamTimeout = 5 * time.Second
+			// unread exceeds the stream buffer, so the listener blocks on it.
+			unread = 12
+		)
+		It("should keep the listener and its socket open until the stream is drained", SpecTimeout(4*streamTimeout), func(ctx SpecContext) {
+			listenCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			socketClosed := make(chan error, 1)
+			server.AppendHandlers(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				Expect(err).To(BeNil())
+				defer ws.Close()
+
+				// Fail rather than hang if the client never registers.
+				Expect(ws.SetReadDeadline(time.Now().Add(streamTimeout))).To(Succeed())
+				messageType, _, err := ws.ReadMessage()
+				Expect(err).To(BeNil())
+				Expect(messageType).To(Equal(websocket.TextMessage))
+				Expect(ws.WriteMessage(websocket.TextMessage, []byte(`{"action": "register", "success": true}`))).To(Succeed())
+
+				for range unread {
+					Expect(ws.WriteMessage(websocket.TextMessage, []byte(`{
+						"action": "notification",
+						"success": true,
+						"source": "foo",
+						"event": "bar",
+						"result": {"not": "checked"}
+					}`))).To(Succeed())
+				}
+
+				// Nothing but the client closing the socket ends this read, and
+				// the deadline keeps the handler from outliving the spec.
+				Expect(ws.SetReadDeadline(time.Now().Add(4 * streamTimeout))).To(Succeed())
+				for {
+					if _, _, err = ws.ReadMessage(); err != nil {
+						socketClosed <- err
+
+						return
+					}
+				}
+			})
+
+			stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{{Source: "foo", Name: "bar"}})
+			Expect(err).To(BeNil())
+
+			// Nothing is drained: the buffer fills up and the listener stops
+			// reading the socket, but neither is released on its own.
+			Consistently(socketClosed, 100*time.Millisecond).ShouldNot(Receive())
+
+			// Draining the stream to its end releases both.
+			cancel()
+
+			drained, closed := 0, false
+			deadline := time.After(streamTimeout)
+			for !closed {
+				select {
+				case _, open := <-stream:
+					if !open {
+						closed = true
+
+						continue
+					}
+
+					drained++
+				case <-deadline:
+					Fail(fmt.Sprintf("the stream did not close within %s of draining it", streamTimeout))
+				}
+			}
+
+			Expect(drained).To(BeNumerically(">=", unread))
+			Eventually(socketClosed, streamTimeout).Should(Receive())
 		})
 	})
 	Context("when the context is canceled while the registration write is blocked", func() {
