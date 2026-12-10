@@ -94,6 +94,14 @@ func (c *client) ListFiles(ctx context.Context, path string) iter.Seq2[types.Fil
 			}
 
 			for _, entry := range page.Entries {
+				// The Freebox v16.1 fs/ls endpoint answers with the directory
+				// itself and with its parent as ordinary entries: they are not
+				// files of the listing, so they are never yielded. A dotfile
+				// such as ".thumbs" is a real entry and stays.
+				if entry.Name == "." || entry.Name == ".." {
+					continue
+				}
+
 				if !yield(*entry, nil) {
 					return
 				}

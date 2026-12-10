@@ -413,6 +413,61 @@ var _ = Describe("filesystem", func() {
 				Expect(pageRequests()).To(Equal(1))
 			})
 		})
+		Context("when the device lists the directory itself and its parent", func() {
+			BeforeEach(func() {
+				// Captured from fs/ls on API 16.1: "." and ".." come back as
+				// ordinary entries, ahead of the entries of the directory.
+				server.AppendHandlers(respondResult(`{
+					"entries": [
+						{"type": "dir", "index": 0, "link": false, "modification": 1796826236, "hidden": true, "mimetype": "inode/directory", "name": ".", "path": "L0Rpc3F1ZQ==", "size": 4096},
+						{"type": "dir", "index": 1, "link": false, "modification": 1767222002, "hidden": true, "mimetype": "inode/directory", "name": "..", "path": "Lw==", "size": 60},
+						{"type": "dir", "index": 2, "link": false, "modification": 1738194665, "hidden": true, "mimetype": "inode/directory", "name": ".fbxgrabberd", "path": "L0Rpc3F1ZS8uZmJ4Z3JhYmJlcmQ=", "size": 4096},
+						{"type": "file", "index": 3, "link": false, "modification": 1738194665, "hidden": false, "mimetype": "text/plain", "name": "notes.txt", "path": "L0Rpc3F1ZS9ub3Rlcy50eHQ=", "size": 12}
+					]
+				}`))
+			})
+			It("should yield the entries of the directory only", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{".fbxgrabberd", "notes.txt"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when a dotfile is a real entry of the directory", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondPage("", "", ".hidden.txt", ".thumbs", "a.txt"))
+			})
+			It("should yield every one of them", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{".hidden.txt", ".thumbs", "a.txt"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the page holds nothing but the directory itself and its parent", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondResult(`{"entries": [
+					{"type": "dir", "hidden": true, "name": ".", "size": 4096},
+					{"type": "dir", "hidden": true, "name": "..", "size": 60}
+				]}`))
+			})
+			It("should yield nothing", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(files).To(BeEmpty())
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the first page carries only the dot entries", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					respondResult(`{"entries": [{"type": "dir", "hidden": true, "name": "."}], "cursor": "c1"}`),
+					respondPage("cursor=c1", "", "a", "b"),
+				)
+			})
+			It("should yield the entries of the next page", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a", "b"}))
+				Expect(pageRequests()).To(Equal(2))
+			})
+		})
 		Context("when the caller breaks out of the loop", func() {
 			BeforeEach(func() {
 				breakAfter = 1
