@@ -60,6 +60,41 @@ func main() {
 
 For details on how to use this client, please refer to the `Client` interface in [`client/client.go`](./client/client.go).
 
+### Listing files
+
+`ListFiles(ctx, path)` returns an `iter.Seq2[types.FileInfo, error]` and walks the listing page by page:
+
+```go
+for file, err := range freebox.ListFiles(ctx, "/Disque/Downloads") {
+    if err != nil {
+        panic(err)
+    }
+
+    fmt.Println(file.Name)
+}
+```
+
+Since API v15 the `fs/ls/{path}` result is a paginated object, `{"entries": [...], "cursor": "..."}`, where the cursor is an opaque continuation value. The iterator requests the pages at the Freebox default page size, passing each cursor back, until a page comes back without one: an absent, empty or JSON `null` cursor all mean the listing is complete. There is no `limit` or filter parameter. Breaking out of the loop stops the requests, and the first error, such as `ErrPathNotFound`, is yielded once before the iteration ends.
+
+The bare array `fs/ls/{path}` returns on API v10, such as `[{"name": "file.txt", ...}]`, is not supported: the iterator expects the v15+ object.
+
+### Listening for events
+
+`ListenEvents` returns a buffered stream of notifications. Keep draining it until it closes: a consumer that stops draining stops the listener from reading its websocket, which keeps the listener and its socket open and loses the notifications that follow. Cancel the context, then drain the stream to its end, to release both.
+
+### Testing with the in-memory fake
+
+To test code that depends on `client.Client` offline without real Freebox hardware, import `github.com/nikolalohinski/free-go/clientfake`:
+
+```go
+fake := clientfake.New()
+fake.SeedFile("/Freebox/notes.txt", []byte("hello"), "text/plain")
+fake.SeedProfile(types.Profile{ID: 1, Name: "Home"})
+fake.SetMethodErrorOnce("GetSystemInfo", errors.New("temporary failure"))
+```
+
+`*clientfake.Fake` implements every method of `client.Client`, is safe for concurrent use, and supports constructor options (`WithClock`, `WithAPIVersion`, `WithPermissions`, `WithSystemInfo`, `WithErrorHook`), `Seed*` fixture helpers, and error-injection hooks (covering the 81 error-returning/iterator methods; fluent setters are not intercepted). See the `clientfake` package doc for the supported contract and known divergences (synchronous task completion, offline auth/payloads, unsupported upload resume, and clean event channel close on cancellation).
+
 ## Generating credentials
 
 At the time of this writing, generating credentials can only be done via the Freebox API. Please see [the documentation of this `terraform` provider](https://nikolalohinski.github.io/terraform-provider-freebox/provider.html#generating-credentials) which leverages `free-go` to provide a simple CLI to interact with the API and generate tokens.
@@ -328,12 +363,40 @@ To run the integration tests, you will first need the following environment vari
 * `FREEBOX_VERSION`: API version of the freebox you want to run against. For example `v10` ;
 * `FREEBOX_APP_ID`: The ID of the application you created to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
 * `FREEBOX_TOKEN`: The private token to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;
+* `FREEBOX_ROOT` *(optional)*: Root disk name used for filesystem and VM disk tests (defaults to `Freebox`) ;
+
+**Warning:** this suite mutates the Freebox it runs against. Run it against a Freebox you can afford to disturb, and do not treat `mage go:integration` as a safe default: it runs every spec, including the writing ones.
+
+The older port forwarding, file management and virtual machine specs are unlabeled and always create resources. They remove most of what they create, but not all of it: the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind once the specs are over.
 
 Then, you should be able to run:
 
 ```shell
 mage go:integration
 ```
+
+New specs that write to the Freebox carry the `mutating` label plus one of:
+* `own-resources`: create and remove their own `free-go-e2e-` resources ;
+* `global-config`: serial round-trips of Freebox-wide settings that restore the original values.
+
+Specs that only read carry the `read-only` label. A run is meant to select positively what it may do, for example:
+* `ginkgo -tags=integration --label-filter='read-only' ./integration` runs the read-only baseline, currently 30 of the 59 specs ;
+* `ginkgo -tags=integration --label-filter='mutating && own-resources' ./integration` runs the labeled specs that only touch resources they create; the few that need a value only the operator can give, listed below, skip unless it is set.
+
+Leaving `FREEBOX_E2E_ALLOW_WRITES` unset is not enough on its own: that variable only skips the labeled writes, while the unlabeled legacy specs still run. Those carry no label, so no positive filter selects them, and an unfiltered run always picks them up.
+
+The `integration` workflow applies the same split: its `workflow_dispatch` input `suite` defaults to `read-only`, which runs `-ginkgo.label-filter=read-only`, and an event that does not set the input (a `push` to `main`, for instance) resolves to the same selection; `full-including-writes` runs `mage go:integration` instead, unlabeled legacy writers included.
+
+Every labeled write spec skips unless `FREEBOX_E2E_ALLOW_WRITES=true` is set, and a few of them need a value only the operator can give:
+* `FREEBOX_E2E_ALLOW_WRITES=true`: required by every `mutating` spec, `own-resources` and `global-config` alike, which skip otherwise ;
+* `FREEBOX_E2E_DHCP_LEASE_IP`: required by the static lease spec. The client cannot read the DHCP pool or dynamic leases, so by setting it you assert the address is inside the DHCP pool and unused; the spec only checks it against the Freebox address, static leases and LAN browser hosts ;
+* `FREEBOX_E2E_NETSHARE_NO_SAVED_PASSWORD=true`: no Samba or AFP password is saved, required by the Samba and AFP round-trips ;
+* `FREEBOX_E2E_DOWNLOAD_NO_SAVED_NNTP_PASSWORD=true`: no NNTP (news) password is saved, required by the download configuration round-trip ;
+* `FREEBOX_E2E_ISOLATED_DEVICE=true`: the Freebox is dedicated to these tests, required by the VPN user update spec alone, which reserves an address of the live VPN client pool.
+
+Known gaps in the cleanup of a real device:
+* the suite removes the upload task of each upload it starts, and only that one: it does not remove upload tasks device-wide, which would also remove tasks it did not create ;
+* the virtual machine fixture downloads a `Logiciels` disk image and can leave both the image and its download task behind after the specs are over.
 
 ## About
 
