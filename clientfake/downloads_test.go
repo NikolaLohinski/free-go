@@ -30,7 +30,7 @@ var _ = Describe("Downloads", func() {
 		Expect(updated.MaxDownloadingTasks).To(Equal(10))
 
 		cfg.MaxDownloadingTasks = 2
-		fake.SeedDownloadConfiguration(cfg)
+		Expect(fake.SeedDownloadConfiguration(cfg)).To(Succeed())
 		seeded, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(seeded.MaxDownloadingTasks).To(Equal(2))
@@ -76,9 +76,9 @@ var _ = Describe("Downloads", func() {
 
 		// Verify SeedDownloadConfiguration also clones input slices.
 		seededSources := []string{"https://example.com/seed.txt"}
-		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+		Expect(fake.SeedDownloadConfiguration(types.DownloadConfiguration{
 			BlockList: types.DlBlockListConfig{Sources: seededSources},
-		})
+		})).To(Succeed())
 		seededSources[0] = "https://mutated-seed.example.com"
 
 		afterSeed, err := fake.GetDownloadConfiguration(ctx)
@@ -112,18 +112,18 @@ var _ = Describe("Downloads", func() {
 		Expect(fetchedRaw.BlockList.Sources).To(Equal(json.RawMessage(`["https://example.com/raw.txt"]`)))
 
 		// Verify typed nil values remain typed nil rather than becoming empty collections.
-		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+		Expect(fake.SeedDownloadConfiguration(types.DownloadConfiguration{
 			BlockList: types.DlBlockListConfig{Sources: ([]any)(nil)},
-		})
+		})).To(Succeed())
 		fetchedNilSlice, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		typedNilSlice, ok := fetchedNilSlice.BlockList.Sources.([]any)
 		Expect(ok).To(BeTrue())
 		Expect(typedNilSlice).To(BeNil())
 
-		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+		Expect(fake.SeedDownloadConfiguration(types.DownloadConfiguration{
 			BlockList: types.DlBlockListConfig{Sources: (map[string]any)(nil)},
-		})
+		})).To(Succeed())
 		fetchedNilMap, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		typedNilMap, ok := fetchedNilMap.BlockList.Sources.(map[string]any)
@@ -274,15 +274,72 @@ var _ = Describe("Downloads", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("cyclic"))
 
-		// SeedDownloadConfiguration with cyclic graph must not panic or corrupt stored config.
-		fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+		// SeedDownloadConfiguration with cyclic graph returns an error and preserves stored config.
+		err = fake.SeedDownloadConfiguration(types.DownloadConfiguration{
 			MaxDownloadingTasks: 88,
 			BlockList:           types.DlBlockListConfig{Sources: cyclicMap},
 		})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cyclic"))
 
 		afterCycles, err := fake.GetDownloadConfiguration(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(afterCycles.MaxDownloadingTasks).To(Equal(7))
+
+		// Acyclic sub-slice sharing a backing array (valid JSON: [null,[null]]) must succeed.
+		acyclicSubSlice := make([]any, 2)
+		acyclicSubSlice[1] = acyclicSubSlice[:1]
+		updatedSub, err := fake.UpdateDownloadConfiguration(ctx, types.DownloadConfiguration{
+			MaxDownloadingTasks: 11,
+			BlockList:           types.DlBlockListConfig{Sources: acyclicSubSlice},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		acyclicSubSlice[0] = "mutated-input"
+		Expect(updatedSub.BlockList.Sources.([]any)[0]).To(BeNil())
+		Expect(updatedSub.BlockList.Sources.([]any)[1]).To(Equal([]any{nil}))
+
+		acyclicSeed := make([]any, 2)
+		acyclicSeed[1] = acyclicSeed[:1]
+		Expect(fake.SeedDownloadConfiguration(types.DownloadConfiguration{
+			MaxDownloadingTasks: 12,
+			BlockList:           types.DlBlockListConfig{Sources: acyclicSeed},
+		})).To(Succeed())
+		seededSub, err := fake.GetDownloadConfiguration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seededSub.MaxDownloadingTasks).To(Equal(12))
+		Expect(seededSub.BlockList.Sources.([]any)[1]).To(Equal([]any{nil}))
+	})
+
+	It("retains ownership of files written by earlier URLs when a later URL fails so EraseDownloadTask removes them", func(ctx SpecContext) {
+		fake.SeedDownloadURL("https://example.com/first.bin", []byte("first-payload"))
+		fake.SeedDownloadURL("https://example.com/blocked.bin", []byte("second-payload"))
+		fake.SeedDirectory("/Freebox/multi/blocked.bin")
+
+		taskID, err := fake.AddDownloadTask(ctx, types.DownloadRequest{
+			DownloadURLs: []string{
+				"https://example.com/first.bin",
+				"https://example.com/blocked.bin",
+			},
+			DownloadDirectory: "/Freebox/multi",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		task, err := fake.GetDownloadTask(ctx, taskID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(task.Status).To(BeEquivalentTo(types.DownloadTaskStatusError))
+		Expect(task.Error).To(Equal(types.DownloadTaskErrorCtxFileError))
+
+		// First URL's file was written before the second URL failed.
+		_, err = fake.GetFileInfo(ctx, "/Freebox/multi/first.bin")
+		Expect(err).NotTo(HaveOccurred())
+
+		// Erasing the failed task must remove the first URL's written file while keeping the directory.
+		Expect(fake.EraseDownloadTask(ctx, taskID)).To(Succeed())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/multi/first.bin")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+		dirInfo, err := fake.GetFileInfo(ctx, "/Freebox/multi/blocked.bin")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dirInfo.Type).To(Equal(types.FileTypeDirectory))
 	})
 
 	It("preserves a later re-seeded file when erasing an earlier download task at the same path", func(ctx SpecContext) {

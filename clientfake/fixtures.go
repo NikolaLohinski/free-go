@@ -201,18 +201,21 @@ func (f *Fake) SeedDownloadURLWithHashes(rawURL string, content []byte, hashes m
 	}
 }
 
-// SeedDownloadConfiguration replaces the stored DownloadConfiguration. Cyclic
-// graphs in BlockList.Sources are ignored without modifying stored state.
-func (f *Fake) SeedDownloadConfiguration(cfg types.DownloadConfiguration) {
+// SeedDownloadConfiguration replaces the stored DownloadConfiguration. Returns
+// an error without modifying stored state if BlockList.Sources contains a
+// cyclic graph.
+func (f *Fake) SeedDownloadConfiguration(cfg types.DownloadConfiguration) error {
 	cloned, err := cloneDownloadConfig(cfg)
 	if err != nil {
-		return
+		return err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.downloadConfig = cloned
+
+	return nil
 }
 
 // SeedVirtualMachineInfo replaces the base VirtualMachinesInfo host capacities.

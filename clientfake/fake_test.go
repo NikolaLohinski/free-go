@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -69,20 +70,40 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 	It("evaluates WithClock outside the state mutex so a re-entrant clock read cannot deadlock", func(ctx SpecContext) {
 		fixed := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
 
+		var reentrantCalls atomic.Int32
 		var fake *clientfake.Fake
 		fake = clientfake.New(clientfake.WithClock(func() time.Time {
 			if fake != nil {
-				_, _ = fake.APIVersion(ctx)
+				probeDone := make(chan struct{})
+				go func() {
+					defer GinkgoRecover()
+					defer close(probeDone)
+
+					_, probeErr := fake.APIVersion(ctx)
+					Expect(probeErr).NotTo(HaveOccurred())
+					reentrantCalls.Add(1)
+				}()
+				Eventually(probeDone).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
 			}
 
 			return fixed
 		}))
 
-		dirPath, err := fake.CreateDirectory(ctx, "/Freebox", "clock-check")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(dirPath).To(Equal("/Freebox/clock-check"))
+		opDone := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(opDone)
 
-		fake.SeedFile("/Freebox/clock-check/note.txt", []byte("ok"), "text/plain")
+			dirPath, err := fake.CreateDirectory(ctx, "/Freebox", "clock-check")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dirPath).To(Equal("/Freebox/clock-check"))
+
+			fake.SeedFile("/Freebox/clock-check/note.txt", []byte("ok"), "text/plain")
+		}()
+		Eventually(opDone).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
+
+		Expect(reentrantCalls.Load()).To(BeNumerically(">=", 2))
+
 		info, err := fake.GetFileInfo(ctx, "/Freebox/clock-check/note.txt")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(info.Modification).To(Equal(uint64(fixed.Unix())))

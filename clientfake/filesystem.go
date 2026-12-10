@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"iter"
+	"maps"
 	"mime"
 	"net/http"
 	goPath "path"
@@ -430,14 +431,15 @@ func (f *Fake) ListFiles(ctx context.Context, dirPath string) iter.Seq2[types.Fi
 		}
 
 		files, err := f.snapshotDirChildren(dirPath)
-		if err != nil {
-			yield(types.FileInfo{}, err)
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			yield(types.FileInfo{}, fmt.Errorf("stopped listing the files at %q: %w", dirPath, ctxErr))
 
 			return
 		}
 
-		if err := ctx.Err(); err != nil {
-			yield(types.FileInfo{}, fmt.Errorf("stopped listing the files at %q: %w", dirPath, err))
+		if err != nil {
+			yield(types.FileInfo{}, err)
 
 			return
 		}
@@ -652,51 +654,78 @@ type plannedTransfer struct {
 	overwrite bool
 }
 
-func (f *Fake) planTransfersLocked(
-	sources []string,
-	rawDstKey, mode string,
-	move bool,
-	task *types.FileSystemTask,
-) ([]plannedTransfer, error) {
-	planned := make([]plannedTransfer, 0, len(sources))
-	multiSource := len(sources) > 1
-
-	for _, src := range sources {
-		srcKey := normalizeFSKey(src)
-		srcEntry, ok := f.fsEntries[srcKey]
-
-		if !ok {
-			task.Error = types.FileTaskErrorFileNotFound
-
-			return nil, nil
+func isPathOverlappingAny(pathKey string, targets []string) bool {
+	for _, target := range targets {
+		if pathKey == target ||
+			strings.HasPrefix(pathKey, target+"/") ||
+			strings.HasPrefix(target, pathKey+"/") {
+			return true
 		}
-
-		dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, multiSource)
-		if srcKey == dstKey {
-			task.Error = types.FileTaskErrorSameFile
-
-			return nil, nil
-		}
-
-		if isNestedTransfer(srcKey, dstKey) {
-			task.Error = types.FileTaskErrorCopyIntoItself
-
-			return nil, nil
-		}
-
-		if f.hasFileAncestorLocked(dstKey) {
-			return nil, transferConflictError(move, "destination ancestor is not a directory")
-		}
-
-		step, err := f.planConflictLocked(srcKey, srcEntry, dstKey, mode, move)
-		if err != nil {
-			return nil, err
-		}
-
-		planned = append(planned, step)
 	}
 
-	return planned, nil
+	return false
+}
+
+func (f *Fake) executeTransferStepLocked(
+	src, rawDstKey, mode string,
+	multiSource, move bool,
+	modTime uint64,
+	writtenDestinations *[]string,
+	task *types.FileSystemTask,
+) error {
+	srcKey := normalizeFSKey(src)
+	if isPathOverlappingAny(srcKey, *writtenDestinations) {
+		task.Error = types.FileTaskErrorCopyIntoItself
+
+		return nil
+	}
+
+	srcEntry, ok := f.fsEntries[srcKey]
+	if !ok {
+		task.Error = types.FileTaskErrorFileNotFound
+
+		return nil
+	}
+
+	dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, multiSource)
+	if srcKey == dstKey {
+		task.Error = types.FileTaskErrorSameFile
+
+		return nil
+	}
+
+	if isNestedTransfer(srcKey, dstKey) {
+		task.Error = types.FileTaskErrorCopyIntoItself
+
+		return nil
+	}
+
+	if f.hasFileAncestorLocked(dstKey) {
+		return transferConflictError(move, "destination ancestor is not a directory")
+	}
+
+	step, err := f.planConflictLocked(srcKey, srcEntry, dstKey, mode, move)
+	if err != nil {
+		return err
+	}
+
+	if step.skip {
+		return nil
+	}
+
+	if step.overwrite {
+		f.removePathLocked(step.dstKey)
+	}
+
+	_ = f.ensureParentDirsAtLocked(step.dstKey, modTime)
+	f.copySubtreeLocked(step.srcKey, step.dstKey)
+	*writtenDestinations = append(*writtenDestinations, step.dstKey)
+
+	if move {
+		f.removePathLocked(step.srcKey)
+	}
+
+	return nil
 }
 
 func (f *Fake) planConflictLocked(
@@ -745,15 +774,55 @@ func (f *Fake) transferFiles(
 	defer f.mu.Unlock()
 
 	rawDstKey := normalizeFSKey(destination)
+	savedEntries := maps.Clone(f.fsEntries)
+	savedDisks := maps.Clone(f.virtualDisks)
+	savedGen := f.nextFSGen
+
+	restore := func() {
+		f.fsEntries = savedEntries
+		f.virtualDisks = savedDisks
+		f.nextFSGen = savedGen
+	}
+
+	multiSource := len(sources) > 1
+	writtenDestinations := make([]string, 0, len(sources))
 
 	var taskDraft types.FileSystemTask
 	taskDraft.Error = types.FileTaskErrorNone
 
-	planned, syncErr := f.planTransfersLocked(sources, rawDstKey, mode, move, &taskDraft)
-	if syncErr != nil {
-		return types.FileSystemTask{}, syncErr
+	for _, src := range sources {
+		syncErr := f.executeTransferStepLocked(
+			src, rawDstKey, mode, multiSource, move, modTime, &writtenDestinations, &taskDraft,
+		)
+		if syncErr != nil {
+			restore()
+
+			return types.FileSystemTask{}, syncErr
+		}
+
+		if taskDraft.Error != types.FileTaskErrorNone {
+			restore()
+
+			task := f.newTransferTaskLocked(sources, destination, nowUnix, move)
+			task.Error = taskDraft.Error
+
+			return f.failFSTaskLocked(task), nil
+		}
 	}
 
+	task := f.newTransferTaskLocked(sources, destination, nowUnix, move)
+	task.NumberFilesDone = int64(len(sources))
+	f.fsTasks[task.ID] = task
+
+	return cloneFSTask(task), nil
+}
+
+func (f *Fake) newTransferTaskLocked(
+	sources []string,
+	destination string,
+	nowUnix int64,
+	move bool,
+) types.FileSystemTask {
 	task := f.newFSTaskAtLocked(sources, destination, nowUnix)
 	task.Type = types.FileTaskTypeCopy
 
@@ -763,32 +832,7 @@ func (f *Fake) transferFiles(
 
 	task.NumberFiles = int64(len(sources))
 
-	if taskDraft.Error != types.FileTaskErrorNone {
-		task.Error = taskDraft.Error
-
-		return f.failFSTaskLocked(task), nil
-	}
-
-	for _, step := range planned {
-		if !step.skip {
-			if step.overwrite {
-				f.removePathLocked(step.dstKey)
-			}
-
-			_ = f.ensureParentDirsAtLocked(step.dstKey, modTime)
-			f.copySubtreeLocked(step.srcKey, step.dstKey)
-
-			if move {
-				f.removePathLocked(step.srcKey)
-			}
-		}
-
-		task.NumberFilesDone++
-	}
-
-	f.fsTasks[task.ID] = task
-
-	return cloneFSTask(task), nil
+	return task
 }
 
 func (f *Fake) resolveTransferDestLocked(

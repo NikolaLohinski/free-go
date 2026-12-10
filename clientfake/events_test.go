@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -106,6 +107,33 @@ var _ = Describe("Events", func() {
 		sub1Err.Code = "mutated_sub1"
 		Expect(sub2Err.Code).To(Equal("original_code"))
 
+		// Wrapped error chains (single %w, nested %w, and errors.Join) isolate mutable
+		// causes per subscriber while preserving sentinel identity and emitter state.
+		wrappedOrigin := &client.APIError{Code: "wrapped_code", Message: "wrapped_msg"}
+		wrappedErr := fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", wrappedOrigin))
+		joinedErr := errors.Join(client.ErrPathNotFound, wrappedErr)
+		fake.EmitRawEvent(vmDesc, types.Event{Error: joinedErr})
+
+		var wEv1, wEv2 types.Event
+		Eventually(ch1).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&wEv1))
+		Eventually(ch2).WithContext(ctx).WithTimeout(time.Second).Should(Receive(&wEv2))
+
+		Expect(errors.Is(wEv1.Error, client.ErrPathNotFound)).To(BeTrue())
+		Expect(errors.Is(wEv2.Error, client.ErrPathNotFound)).To(BeTrue())
+
+		var wSub1, wSub2 *client.APIError
+		Expect(errors.As(wEv1.Error, &wSub1)).To(BeTrue())
+		Expect(errors.As(wEv2.Error, &wSub2)).To(BeTrue())
+		Expect(wSub1.Code).To(Equal("wrapped_code"))
+		Expect(wSub2.Code).To(Equal("wrapped_code"))
+
+		wSub1.Code = "mutated_wrapped_sub1"
+		wSub2.Message = "mutated_wrapped_sub2"
+		Expect(wSub2.Code).To(Equal("wrapped_code"))
+		Expect(wSub1.Message).To(Equal("wrapped_msg"))
+		Expect(wrappedOrigin.Code).To(Equal("wrapped_code"))
+		Expect(wrappedOrigin.Message).To(Equal("wrapped_msg"))
+
 		cancel1()
 		cancel2()
 		expectEventChannelClosed(ctx, ch1)
@@ -124,20 +152,31 @@ var _ = Describe("Events", func() {
 		const bufferCap = 10
 		const totalEmitted = 15
 
-		// Fill the 10-slot buffer synchronously without a consumer.
-		for idx := range bufferCap {
-			Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
-				ID:     idx,
-				Status: types.RunningStatus,
-			})).To(Succeed())
-		}
+		// Fill the 10-slot buffer from a goroutine so any buffer-size regression fails
+		// with a bounded timeout instead of hanging.
+		filled := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(filled)
+
+			for idx := range bufferCap {
+				Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
+					ID:     idx,
+					Status: types.RunningStatus,
+				})).To(Succeed())
+			}
+		}()
+		Eventually(filled).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
 
 		// The 11th..15th emits must block while the buffer is full, without holding
 		// the state mutex (so other Fake methods stay responsive).
+		emitStarted := make(chan struct{})
 		emitDone := make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
 			defer close(emitDone)
+
+			close(emitStarted)
 
 			for idx := bufferCap; idx < totalEmitted; idx++ {
 				Expect(fake.EmitEvent(vmDesc, types.VmStateChange{
@@ -147,11 +186,20 @@ var _ = Describe("Events", func() {
 			}
 		}()
 
-		// Fake methods remain unblocked while the emitter is blocked on backpressure.
-		_, err = fake.APIVersion(ctx)
-		Expect(err).NotTo(HaveOccurred())
+		Eventually(emitStarted).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
+		Consistently(emitDone).WithContext(ctx).WithTimeout(30 * time.Millisecond).WithPolling(5 * time.Millisecond).ShouldNot(BeClosed())
 
-		Consistently(emitDone, 30*time.Millisecond, 5*time.Millisecond).ShouldNot(BeClosed())
+		// Probe state-lock responsiveness in a bounded goroutine while the emitter is
+		// provably blocked on backpressure.
+		probeDone := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(probeDone)
+
+			_, probeErr := fake.APIVersion(ctx)
+			Expect(probeErr).NotTo(HaveOccurred())
+		}()
+		Eventually(probeDone).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
 
 		// Concurrent consumer drains all 15 events in order; nothing is lost and emitter unblocks.
 		for idx := range totalEmitted {
@@ -166,19 +214,29 @@ var _ = Describe("Events", func() {
 		Eventually(emitDone).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
 
 		// Canceling a subscriber whose buffer is full cleanly unblocks a blocked emitter.
-		for idx := range bufferCap {
-			Expect(fake.EmitEvent(vmDesc, types.VmStateChange{ID: idx, Status: types.RunningStatus})).To(Succeed())
-		}
+		refilled := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(refilled)
 
+			for idx := range bufferCap {
+				Expect(fake.EmitEvent(vmDesc, types.VmStateChange{ID: idx, Status: types.RunningStatus})).To(Succeed())
+			}
+		}()
+		Eventually(refilled).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
+
+		blockedStarted := make(chan struct{})
 		blockedDone := make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
 			defer close(blockedDone)
 
+			close(blockedStarted)
 			Expect(fake.EmitEvent(vmDesc, types.VmStateChange{ID: 99, Status: types.StoppedStatus})).To(Succeed())
 		}()
 
-		Consistently(blockedDone, 20*time.Millisecond, 5*time.Millisecond).ShouldNot(BeClosed())
+		Eventually(blockedStarted).WithContext(ctx).WithTimeout(time.Second).Should(BeClosed())
+		Consistently(blockedDone).WithContext(ctx).WithTimeout(20 * time.Millisecond).WithPolling(5 * time.Millisecond).ShouldNot(BeClosed())
 
 		cancel()
 

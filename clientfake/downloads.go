@@ -33,8 +33,10 @@ type downloadEntry struct {
 }
 
 type visitKey struct {
-	ptr uintptr
-	typ reflect.Type
+	ptr      uintptr
+	length   int
+	capacity int
+	typ      reflect.Type
 }
 
 func cloneReflectSlice(val reflect.Value, visiting map[visitKey]struct{}) (reflect.Value, error) {
@@ -43,7 +45,12 @@ func cloneReflectSlice(val reflect.Value, visiting map[visitKey]struct{}) (refle
 	}
 
 	if val.Len() > 0 {
-		key := visitKey{ptr: val.Pointer(), typ: val.Type()}
+		key := visitKey{
+			ptr:      val.Pointer(),
+			length:   val.Len(),
+			capacity: val.Cap(),
+			typ:      val.Type(),
+		}
 		if _, seen := visiting[key]; seen {
 			return reflect.Value{}, fmt.Errorf("cyclic slice value of type %q", val.Type().String())
 		}
@@ -357,7 +364,7 @@ func (f *Fake) AddDownloadTask(ctx context.Context, request types.DownloadReques
 			Error:             types.DownloadTaskErrorInvalidURL,
 			CreatedTimestamp:  types.Timestamp{Time: now},
 			DownloadDirectory: types.Base64Path(downloadDir),
-		})
+		}, nil)
 
 		return taskID, nil
 	}
@@ -367,11 +374,14 @@ func (f *Fake) AddDownloadTask(ctx context.Context, request types.DownloadReques
 	return taskID, nil
 }
 
-func (f *Fake) recordFailedDownloadLocked(task types.DownloadTask) {
+func (f *Fake) recordFailedDownloadLocked(task types.DownloadTask, ownedFiles []ownedFile) {
 	task.Type = types.DownloadTaskTypeHTTP
 	task.Status = types.DownloadTaskStatusError
 	task.IOPriority = types.DownloadTaskIOPriorityNormal
-	f.downloadTasks[task.ID] = &downloadEntry{task: task}
+	f.downloadTasks[task.ID] = &downloadEntry{
+		task:       task,
+		ownedFiles: ownedFiles,
+	}
 }
 
 func (f *Fake) downloadSingleURLLocked(
@@ -444,7 +454,7 @@ func (f *Fake) executeDownloadLocked(
 		if !ok {
 			failedTask.Name = taskName
 			failedTask.SizeBytes = size
-			f.recordFailedDownloadLocked(failedTask)
+			f.recordFailedDownloadLocked(failedTask, ownedFiles)
 
 			return
 		}

@@ -134,11 +134,17 @@ var _ = Describe("Network, DHCP, LAN, and port forwarding", func() {
 		Expect(errors.As(err, &apiErr)).To(BeTrue())
 		Expect(apiErr.Code).To(Equal("noent"))
 
+		var updateAPIErr *client.APIError
 		_, err = fake.UpdateDHCPStaticLease(ctx, "aa:bb:cc:dd:ee:11", types.DHCPStaticLeasePayload{})
 		Expect(errors.Is(err, client.ErrDHCPStaticLeaseNotFound)).To(BeTrue())
+		Expect(errors.As(err, &updateAPIErr)).To(BeTrue())
+		Expect(updateAPIErr.Code).To(Equal("noent"))
 
+		var deleteAPIErr *client.APIError
 		err = fake.DeleteDHCPStaticLease(ctx, "aa:bb:cc:dd:ee:11")
 		Expect(errors.Is(err, client.ErrDHCPStaticLeaseNotFound)).To(BeTrue())
+		Expect(errors.As(err, &deleteAPIErr)).To(BeTrue())
+		Expect(deleteAPIErr.Code).To(Equal("noent"))
 	})
 
 	It("supports LAN config and LAN browser operations", func(ctx SpecContext) {

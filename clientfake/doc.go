@@ -22,10 +22,20 @@
 //   - Synchronous task completion: Filesystem, download, and virtual disk
 //     tasks finish immediately rather than progressing through queued/running
 //     states.
-//   - Upload resume (FileUploadStartActionForceResume): Rejected with a
-//     wrapped *types.WebSocketResponseError (ErrorCode "unsupported"), because
-//     client.Client.FileUploadStart discards server file_size offsets and only
-//     matches tasks with Uploaded == 0.
+//   - Compound not-found errors: On UpdateDHCPStaticLease,
+//     DeleteDHCPStaticLease, and GetVirtualDiskInfo, the fake returns compound
+//     errors wrapping both the client.Err* sentinel
+//     (ErrDHCPStaticLeaseNotFound / ErrPathNotFound) and the corresponding
+//     *client.APIError ("noent" / DiskErrorNotFound), whereas the real client
+//     returns bare sentinels on those branches.
+//   - Upload resume and oversized writes: FileUploadStartActionForceResume is
+//     rejected with a wrapped *types.WebSocketResponseError
+//     (ErrorCode "unsupported"), because client.Client.FileUploadStart discards
+//     server file_size offsets and only matches tasks with Uploaded == 0.
+//     Oversized UploadWriter.Write calls are strictly rejected with
+//     io.ErrShortWrite without advancing Uploaded and cancel on Close() without
+//     publishing a file, whereas the real client relies on server-side rejection
+//     and can publish a truncated upload if a server accepts it.
 //   - Event stream cancellation (ListenEvents): Matches the real client's
 //     10-slot buffered channel and blocking backpressure (no silent drops).
 //     Unlike the real WebSocket reader, canceling ctx closes the channel

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -164,6 +165,19 @@ var _ = Describe("Filesystem", func() {
 				}
 			}
 			Expect(visited).To(Equal(3))
+		})
+
+		It("yields context.Canceled when cancellation occurs during snapshotDirChildren even on a missing path", func(ctx SpecContext) {
+			snapCtx := &cancelOnErrCallContext{Context: ctx, cancelAt: 3}
+
+			var errs []error
+			for _, err := range fake.ListFiles(snapCtx, "/Freebox/does-not-exist") {
+				errs = append(errs, err)
+			}
+
+			Expect(errs).To(HaveLen(1))
+			Expect(errors.Is(errs[0], context.Canceled)).To(BeTrue())
+			Expect(errors.Is(errs[0], client.ErrPathNotFound)).To(BeFalse())
 		})
 
 		It("re-checks context cancellation after the error hook even on an empty directory", func(ctx SpecContext) {
@@ -421,4 +435,147 @@ var _ = Describe("Filesystem", func() {
 		_, err = fake.GetFileInfo(ctx, "/Freebox/rawarchive")
 		Expect(err).To(Equal(client.ErrPathNotFound))
 	})
+
+	It("handles overlapping multi-source MoveFiles and CopyFiles without panicking or clobbering results", func(ctx SpecContext) {
+		// (a) Parent + child in one MoveFiles: [parent, child] rejects cleanly without nil-deref
+		// and rolls back so all sources stay intact.
+		fake.SeedFile("/Freebox/dir/child.txt", []byte("child-data"), "text/plain")
+		fake.SeedDirectory("/Freebox/dst")
+
+		moveParentChild, err := fake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/dir", "/Freebox/dir/child.txt"},
+			"/Freebox/dst",
+			types.FileMoveModeOverwrite,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(moveParentChild.State).To(Equal(types.FileTaskStateFailed))
+		Expect(moveParentChild.Error).To(Equal(types.FileTaskErrorFileNotFound))
+
+		// Sources are preserved and destination was rolled back cleanly.
+		srcChild, err := fake.GetFile(ctx, "/Freebox/dir/child.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(srcChild.Content)).To(Equal([]byte("child-data")))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/dst/dir")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// Reverse order [child, parent] moves child out, then moves remaining parent cleanly.
+		moveChildParent, err := fake.MoveFiles(
+			ctx,
+			[]string{"/Freebox/dir/child.txt", "/Freebox/dir"},
+			"/Freebox/dst",
+			"",
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(moveChildParent.State).To(Equal(types.FileTaskStateDone))
+		movedChild, err := fake.GetFile(ctx, "/Freebox/dst/child.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(movedChild.Content)).To(Equal([]byte("child-data")))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/dst/dir")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/dir")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// (b) Parent + child in one CopyFiles succeeds without clobbering either destination.
+		fake.SeedFile("/Freebox/cdir/leaf.txt", []byte("leaf-data"), "text/plain")
+		fake.SeedDirectory("/Freebox/cdst")
+
+		copyParentChild, err := fake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/cdir", "/Freebox/cdir/leaf.txt"},
+			"/Freebox/cdst",
+			"",
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(copyParentChild.State).To(Equal(types.FileTaskStateDone))
+		f1, err := fake.GetFile(ctx, "/Freebox/cdst/cdir/leaf.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(f1.Content)).To(Equal([]byte("leaf-data")))
+		f2, err := fake.GetFile(ctx, "/Freebox/cdst/leaf.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(f2.Content)).To(Equal([]byte("leaf-data")))
+
+		// (c) Overlapping sources across directories sharing the same basename.
+		fake.SeedFile("/Freebox/a/shared.txt", []byte("from-a"), "text/plain")
+		fake.SeedFile("/Freebox/b/shared.txt", []byte("from-b"), "text/plain")
+		fake.SeedDirectory("/Freebox/merge")
+
+		// Empty mode fails with per-method destination conflict and rolls back both sources & dest.
+		_, err = fake.MoveFiles(ctx, []string{"/Freebox/a/shared.txt", "/Freebox/b/shared.txt"}, "/Freebox/merge", "")
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/a/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/b/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fake.GetFileInfo(ctx, "/Freebox/merge/shared.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		var apiErr *client.APIError
+		_, err = fake.CopyFiles(ctx, []string{"/Freebox/a/shared.txt", "/Freebox/b/shared.txt"}, "/Freebox/merge", "")
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		Expect(errors.As(err, &apiErr)).To(BeTrue())
+		Expect(apiErr.Code).To(Equal("destination_conflict"))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/merge/shared.txt")
+		Expect(err).To(Equal(client.ErrPathNotFound))
+
+		// Skip mode preserves first transfer's result and skips the colliding second transfer.
+		skipCopy, err := fake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/a/shared.txt", "/Freebox/b/shared.txt"},
+			"/Freebox/merge",
+			types.FileCopyModeSkip,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(skipCopy.State).To(Equal(types.FileTaskStateDone))
+		kept, err := fake.GetFile(ctx, "/Freebox/merge/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(kept.Content)).To(Equal([]byte("from-a")))
+
+		// Both mode preserves both colliding sources without clobbering.
+		fake.SeedDirectory("/Freebox/merge-both")
+		bothCopy, err := fake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/a/shared.txt", "/Freebox/b/shared.txt"},
+			"/Freebox/merge-both",
+			types.FileCopyModeBoth,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bothCopy.State).To(Equal(types.FileTaskStateDone))
+		firstFile, err := fake.GetFile(ctx, "/Freebox/merge-both/shared.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(firstFile.Content)).To(Equal([]byte("from-a")))
+		secondFile, err := fake.GetFile(ctx, "/Freebox/merge-both/shared_copy.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(secondFile.Content)).To(Equal([]byte("from-b")))
+
+		// Earlier destination overlapping a later source rejects cleanly and preserves all sources.
+		fake.SeedFile("/Freebox/src1/sub/file.txt", []byte("from-src1"), "text/plain")
+		fake.SeedFile("/Freebox/src2/sub/file.txt", []byte("from-src2"), "text/plain")
+		overlapTask, err := fake.CopyFiles(
+			ctx,
+			[]string{"/Freebox/src1/sub", "/Freebox/src2/sub/file.txt"},
+			"/Freebox/src2",
+			types.FileCopyModeOverwrite,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(overlapTask.State).To(Equal(types.FileTaskStateFailed))
+		Expect(overlapTask.Error).To(Equal(types.FileTaskErrorCopyIntoItself))
+		intact, err := fake.GetFile(ctx, "/Freebox/src2/sub/file.txt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(io.ReadAll(intact.Content)).To(Equal([]byte("from-src2")))
+	})
 })
+
+type cancelOnErrCallContext struct {
+	context.Context
+	calls    atomic.Int32
+	cancelAt int32
+}
+
+func (c *cancelOnErrCallContext) Err() error {
+	if c.calls.Add(1) >= c.cancelAt {
+		return context.Canceled
+	}
+
+	return c.Context.Err()
+}
