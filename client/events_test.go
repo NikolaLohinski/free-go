@@ -327,7 +327,7 @@ var _ = Describe("events registration cancellation", func() {
 	})
 	Context("when the context is canceled while waiting for the registration reply", func() {
 		const withheldReplyTimeout = 5 * time.Second
-		It("should return the context error promptly and close the connection", func(ctx SpecContext) {
+		It("should return the context error promptly and close the connection", SpecTimeout(4*withheldReplyTimeout), func(ctx SpecContext) {
 			listenCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			serverReadErr := make(chan error, 1)
@@ -336,6 +336,8 @@ var _ = Describe("events registration cancellation", func() {
 				Expect(err).To(BeNil())
 				defer ws.Close()
 
+				// Fail rather than hang if the client never sends the register action.
+				Expect(ws.SetReadDeadline(time.Now().Add(withheldReplyTimeout))).To(Succeed())
 				messageType, _, err := ws.ReadMessage()
 				Expect(err).To(BeNil())
 				Expect(messageType).To(Equal(websocket.TextMessage))
@@ -366,7 +368,7 @@ var _ = Describe("events registration cancellation", func() {
 	})
 	Context("when the context is canceled while the registration write is blocked", func() {
 		const releaseTimeout = 5 * time.Second
-		It("should return the context error promptly and close the connection", func(ctx SpecContext) {
+		It("should return the context error promptly and close the connection", SpecTimeout(4*releaseTimeout), func(ctx SpecContext) {
 			listenCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			// A register action far larger than the socket buffers blocks the
@@ -384,7 +386,9 @@ var _ = Describe("events registration cancellation", func() {
 				defer ws.Close()
 
 				// The first frame header proves the client is writing the
-				// register action; stop reading and cancel mid-write.
+				// register action; stop reading and cancel mid-write. Fail
+				// rather than hang if the client never starts writing it.
+				Expect(ws.SetReadDeadline(time.Now().Add(releaseTimeout))).To(Succeed())
 				_, _, err = ws.NextReader()
 				Expect(err).To(BeNil())
 				canceledAt <- time.Now()
