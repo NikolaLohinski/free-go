@@ -794,15 +794,11 @@ func (f *Fake) transferFiles(
 	defer f.mu.Unlock()
 
 	rawDstKey := normalizeFSKey(destination)
-	savedEntries := maps.Clone(f.fsEntries)
-	savedDisks := maps.Clone(f.virtualDisks)
-	savedGen := f.nextFSGen
-
-	restore := func() {
-		f.fsEntries = savedEntries
-		f.virtualDisks = savedDisks
-		f.nextFSGen = savedGen
+	if err := f.validateMultiSourceCollisionsLocked(sources, rawDstKey, mode, move); err != nil {
+		return types.FileSystemTask{}, err
 	}
+
+	restore := f.snapshotFSStateLocked()
 
 	multiSource := len(sources) > 1
 	writtenDestinations := make([]string, 0, len(sources))
@@ -835,6 +831,80 @@ func (f *Fake) transferFiles(
 	f.fsTasks[task.ID] = task
 
 	return cloneFSTask(task), nil
+}
+
+// validateMultiSourceCollisionsLocked detects overlapping resolved destinations
+// before staging any step so an earlier parent move cannot remove a
+// same-basename child and mask a destination conflict as FileTaskErrorFileNotFound.
+//
+// Note: exact Freebox firmware responses for overlapping multi-source requests
+// are unverified against a real device.
+func (f *Fake) validateMultiSourceCollisionsLocked(
+	sources []string,
+	rawDstKey, mode string,
+	move bool,
+) error {
+	if len(sources) <= 1 ||
+		mode == string(types.FileCopyModeSkip) ||
+		mode == string(types.FileCopyModeBoth) {
+		return nil
+	}
+
+	resolved := make([]string, 0, len(sources))
+	resolvedModTimes := make([]uint64, 0, len(sources))
+
+	for _, src := range sources {
+		srcKey := normalizeFSKey(src)
+
+		srcEntry, ok := f.fsEntries[srcKey]
+		if !ok {
+			return nil
+		}
+
+		dstKey := f.resolveTransferDestLocked(srcKey, srcEntry, rawDstKey, true)
+		if hasDestinationCollision(dstKey, srcEntry.modTime, mode, resolved, resolvedModTimes) {
+			return transferConflictError(move, "destination collides with another transfer in the same request")
+		}
+
+		resolved = append(resolved, dstKey)
+		resolvedModTimes = append(resolvedModTimes, srcEntry.modTime)
+	}
+
+	return nil
+}
+
+func hasDestinationCollision(
+	dstKey string,
+	modTime uint64,
+	mode string,
+	resolved []string,
+	resolvedModTimes []uint64,
+) bool {
+	for idx, prior := range resolved {
+		if !isPathOverlappingAny(dstKey, []string{prior}) {
+			continue
+		}
+
+		if mode == string(types.FileCopyModeRecent) && dstKey == prior && modTime <= resolvedModTimes[idx] {
+			continue
+		}
+
+		return true
+	}
+
+	return false
+}
+
+func (f *Fake) snapshotFSStateLocked() func() {
+	savedEntries := maps.Clone(f.fsEntries)
+	savedDisks := maps.Clone(f.virtualDisks)
+	savedGen := f.nextFSGen
+
+	return func() {
+		f.fsEntries = savedEntries
+		f.virtualDisks = savedDisks
+		f.nextFSGen = savedGen
+	}
 }
 
 func (f *Fake) newTransferTaskLocked(

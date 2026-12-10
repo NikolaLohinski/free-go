@@ -617,17 +617,17 @@ var _ = Describe("Filesystem", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(sameStill.Content)).To(Equal([]byte("child-same")))
 
-		moveSameOrder, err := fake.MoveFiles(
+		_, err = fake.MoveFiles(
 			ctx,
 			[]string{"/Freebox/same", "/Freebox/same/same"},
 			"/Freebox/same-dst",
 			types.FileMoveModeOverwrite,
 		)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(moveSameOrder.State).To(Equal(types.FileTaskStateFailed))
-		Expect(moveSameOrder.Error).To(Equal(types.FileTaskErrorFileNotFound))
+		Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
 		_, err = fake.GetFileInfo(ctx, "/Freebox/same-dst/same")
 		Expect(err).To(Equal(client.ErrPathNotFound))
+		_, err = fake.GetFileInfo(ctx, "/Freebox/same")
+		Expect(err).NotTo(HaveOccurred())
 		sameAfter, err := fake.GetFile(ctx, "/Freebox/same/same")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(io.ReadAll(sameAfter.Content)).To(Equal([]byte("child-same")))
