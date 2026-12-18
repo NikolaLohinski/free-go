@@ -358,7 +358,26 @@ To generate and open a coverage report:
 mage go:cover
 ```
 
-To run the integration tests, you will first need the following environment variables defined:
+#### Integration test modes
+
+The integration suite supports two client modes controlled by `FREEBOX_E2E_CLIENT`:
+
+* **Real-device mode** (default, when `FREEBOX_E2E_CLIENT` is unset or `device`): runs against a live Freebox using the `FREEBOX_*` credentials and label filters (`read-only`, `mutating`) described below.
+* **Offline `clientfake` mode** (`FREEBOX_E2E_CLIENT=fake`): runs the read-only specs in memory against `clientfake` with no Freebox credentials or network access:
+
+  ```shell
+  FREEBOX_E2E_CLIENT=fake go test -tags=integration ./integration \
+    -ginkgo.v -ginkgo.fail-on-empty -ginkgo.fail-on-pending \
+    -ginkgo.label-filter='read-only && !http-transport'
+  ```
+
+  Two `read-only` specs in `integration/client_options_test.go` carry the additional `http-transport` label and stay real-device-only because `clientfake` is an in-memory `client.Client` with no HTTP transport:
+  * `"should send every request, including login, through the given HTTP client"`
+  * `"should surface the HTTP client error directly"`
+
+  In CI, `.github/workflows/build.yml` runs the remaining 28 read-only specs offline with all `FREEBOX_*` and `FREEBOX_E2E_*` variables unset and fails if any spec fails, is pending, or is skipped.
+
+To run the integration tests against a real Freebox, you will first need the following environment variables defined:
 * `FREEBOX_ENDPOINT`: IP Address or DNS name to reach out to your Freebox. Usually `mafreebox.freebox.fr` works ;
 * `FREEBOX_VERSION`: API version of the freebox you want to run against. For example `v10` ;
 * `FREEBOX_APP_ID`: The ID of the application you created to authenticate to the Freebox (see [the login documentation](https://dev.freebox.fr/sdk/os/login/)) ;

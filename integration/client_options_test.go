@@ -45,7 +45,7 @@ func (f failingHTTPClient) Do(*http.Request) (*http.Response, error) { return ni
 const unknownIdentifier int64 = math.MaxInt32
 
 var _ = ginkgo.Describe("client options and error paths", ginkgo.Label("read-only"), func() {
-	ginkgo.Context("using a custom HTTP client", func() {
+	ginkgo.Context("using a custom HTTP client", ginkgo.Label("http-transport"), func() {
 		ginkgo.It("should send every request, including login, through the given HTTP client", func(ctx ginkgo.SpecContext) {
 			recorder := new(recordingHTTPClient)
 
@@ -90,7 +90,7 @@ var _ = ginkgo.Describe("client options and error paths", ginkgo.Label("read-onl
 
 	ginkgo.Context("logging in with invalid credentials", func() {
 		ginkgo.It("should return ErrAppIDIsNotSet without contacting the Freebox", func(ctx ginkgo.SpecContext) {
-			fbClient, err := client.New(endpoint, version)
+			fbClient, err := newClient()
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 			_, err = fbClient.WithHTTPClient(failingHTTPClient{err: errors.New("unexpected request")}).WithPrivateToken(token).Login(ctx)
@@ -98,7 +98,7 @@ var _ = ginkgo.Describe("client options and error paths", ginkgo.Label("read-onl
 		})
 
 		ginkgo.It("should surface the Freebox API error for a wrong private token", func(ctx ginkgo.SpecContext) {
-			fbClient, err := client.New(endpoint, version)
+			fbClient, err := newClient()
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
 			_, err = fbClient.WithAppID(appID).WithPrivateToken(uniqueTestName("wrong-token")).Login(ctx)
