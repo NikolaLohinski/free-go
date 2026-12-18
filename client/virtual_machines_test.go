@@ -93,6 +93,45 @@ var _ = Describe("virtual machines", func() {
 				))
 			})
 		})
+		Context("when sata_ports is an empty object", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest(http.MethodGet, fmt.Sprintf("/api/%s/vm/info/", version)),
+						ghttp.RespondWith(http.StatusOK, `{
+							"success": true,
+							"result": {
+								"usb_used": false,
+								"sata_used": false,
+								"sata_ports": {},
+								"used_memory": 2048,
+								"usb_ports": [
+									"usb-external-type-a"
+								],
+								"used_cpus": 2,
+								"total_memory": 2048,
+								"total_cpus": 2
+							}
+						}`),
+					),
+				)
+			})
+			It("should return the virtual machine info with empty sata ports", func() {
+				Expect(*returnedErr).To(BeNil())
+				Expect((*returnedInfo)).To(Equal(types.VirtualMachinesInfo{
+					USBUsed:    false,
+					SATAUsed:   false,
+					SATAPorts:  []string{},
+					UsedMemory: 2048,
+					USBPorts: []string{
+						"usb-external-type-a",
+					},
+					UsedCPUs:    2,
+					TotalMemory: 2048,
+					TotalCPUs:   2,
+				}))
+			})
+		})
 		Context("when server fails to respond", func() {
 			BeforeEach(func() {
 				server.Close()

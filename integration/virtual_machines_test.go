@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strconv"
@@ -60,7 +61,22 @@ var _ = Describe("virtual machines", Ordered, func() {
 		}
 	})
 	Context("full lifecycle for a virtual machine", func() {
-		It("should not return an error nor unexpected responses", func() {
+		It("should not return an error nor unexpected responses", func(ctx SpecContext) {
+			// Registered before the leak check, so LIFO deletes a virtual
+			// machine left behind by a failing spec once the leak check and
+			// the event listener teardown below are over.
+			var virtualMachineID int64
+			DeferCleanup(func(cleanupCtx SpecContext) {
+				if virtualMachineID == 0 {
+					return
+				}
+
+				deleteVirtualMachine(cleanupCtx, freeboxClient, virtualMachineID)
+			})
+
+			// Registered second so it runs after the event listener teardown below.
+			expectNoLeakedGoroutines()
+
 			// create the virtual machine
 			virtualMachine, err := freeboxClient.CreateVirtualMachine(ctx, types.VirtualMachinePayload{
 				Name:     fmt.Sprintf("free-go.integration.tests.%s", uuid.New().String())[:30],
@@ -71,56 +87,99 @@ var _ = Describe("virtual machines", Ordered, func() {
 				VCPUs:    1,
 			})
 			Expect(err).To(BeNil())
+			virtualMachineID = virtualMachine.ID
 
-			// register for state change
-			eventStream, err := freeboxClient.ListenEvents(ctx, []types.EventDescription{
-				{
-					Source: "vm",
-					Name:   "state_changed",
-				},
+			// register for state change, and stop listening once the spec is over
+			// (the spec context is canceled as soon as the spec returns);
+			// like the events spec, a stalled registration fails after a timeout
+			// instead of hanging the spec
+			type listenResult struct {
+				stream chan types.Event
+				err    error
+			}
+			listenCtx, stopListening := context.WithCancel(ctx)
+			listenCh := make(chan listenResult, 1)
+			var (
+				eventStream chan types.Event
+				// received tells whether the spec took the registration result;
+				// both it and the cleanup run on the Ginkgo goroutine.
+				received bool
+			)
+			// Registered before waiting for the registration, so it also owns a
+			// result that arrives after the wait below timed out.
+			DeferCleanup(func(cleanupCtx SpecContext) {
+				stopListening()
+				if !received {
+					var late listenResult
+					Eventually(listenCh, "10s").WithContext(cleanupCtx).Should(Receive(&late))
+					eventStream = late.stream
+				}
+				if eventStream == nil {
+					return
+				}
+				// Drain the events sent while the listener shuts down without
+				// losing any, until the stream is closed.
+				Eventually(func(g Gomega) {
+					for {
+						event, received, closed := pollStream(eventStream)
+						if closed {
+							return
+						}
+						if !received {
+							g.Expect(closed).To(BeTrue(), "waiting for the event stream to close")
+
+							return
+						}
+						if event.Error != nil &&
+							!errors.Is(event.Error, context.Canceled) &&
+							!errors.Is(event.Error, context.DeadlineExceeded) {
+							StopTrying("received an unexpected event error").Wrap(event.Error).Now()
+						}
+					}
+				}, "10s").WithContext(cleanupCtx).Should(Succeed())
 			})
-			Expect(err).To(BeNil())
-
-			// watch events
-			isRunning := false
 			go func() {
 				defer GinkgoRecover()
-				event := <-eventStream
-				Expect(event.Error).To(BeNil())
-				Expect(string(event.Notification.Source)).To(Equal("vm"))
-				Expect(string(event.Notification.Event)).To(Equal("state_changed"))
-				Expect(event.Notification.Result).To(MatchJSON(`{
-					"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
-					"status": "` + types.RunningStatus + `"
-				}`))
-				isRunning = true
+
+				stream, err := freeboxClient.ListenEvents(listenCtx, []types.EventDescription{
+					{
+						Source: "vm",
+						Name:   "state_changed",
+					},
+				})
+				listenCh <- listenResult{stream: stream, err: err}
 			}()
+			var listened listenResult
+			Eventually(listenCh, "10s").Should(Receive(&listened))
+			received, eventStream = true, listened.stream
+			Expect(listened.err).To(BeNil())
 
 			// start the virtual machine
 			Expect(freeboxClient.StartVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
 
 			// wait for the virtual machine to be running
-			Eventually(func() bool { return isRunning }, "30s").Should(BeTrue())
-
-			// watch events
-			go func() {
-				defer GinkgoRecover()
-				event := <-eventStream
-				Expect(event.Error).To(BeNil())
-				Expect(string(event.Notification.Source)).To(Equal("vm"))
-				Expect(string(event.Notification.Event)).To(Equal("state_changed"))
-				Expect(event.Notification.Result).To(MatchJSON(`{
-					"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
-					"status": "` + types.StoppedStatus + `"
-				}`))
-				isRunning = false
-			}()
+			var event types.Event
+			Eventually(eventStream, "30s").Should(Receive(&event))
+			Expect(event.Error).To(BeNil())
+			Expect(string(event.Notification.Source)).To(Equal("vm"))
+			Expect(string(event.Notification.Event)).To(Equal("state_changed"))
+			Expect(event.Notification.Result).To(MatchJSON(`{
+				"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
+				"status": "` + types.RunningStatus + `"
+			}`))
 
 			// stop the virtual machine
 			Expect(freeboxClient.KillVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())
 
 			// wait for the virtual machine to be stopped
-			Eventually(func() bool { return isRunning }, "30s").Should(BeFalse())
+			Eventually(eventStream, "30s").Should(Receive(&event))
+			Expect(event.Error).To(BeNil())
+			Expect(string(event.Notification.Source)).To(Equal("vm"))
+			Expect(string(event.Notification.Event)).To(Equal("state_changed"))
+			Expect(event.Notification.Result).To(MatchJSON(`{
+				"id": ` + strconv.Itoa(int(virtualMachine.ID)) + `,
+				"status": "` + types.StoppedStatus + `"
+			}`))
 
 			// delete the virtual machine
 			Expect(freeboxClient.DeleteVirtualMachine(ctx, virtualMachine.ID)).To(BeNil())

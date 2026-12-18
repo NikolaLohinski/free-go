@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/setup-go@v5
         with:
-          go-version: 1.21
+          go-version: 1.24
       - uses: actions/checkout@v4
       - run: go mod tidy && git diff --exit-code go.mod go.sum
   build:
@@ -24,9 +24,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v2
         with:
-          go-version: 1.21
+          go-version: 1.24
       - name: Build
         run: go build -v ./...
+      - name: Compile integration tests
+        run: go test -tags=integration -c -o /dev/null ./integration
   test:
     runs-on: ubuntu-latest
     name: Run tests with mage
@@ -36,7 +38,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: 1.21
+          go-version: 1.24
       - name: Install Mage
         uses: magefile/mage-action@v3
         with:
@@ -45,3 +47,58 @@ jobs:
         run: mage install
       - name: Run tests
         run: mage go:test
+  integration-offline:
+    runs-on: ubuntu-latest
+    name: Run offline read-only E2E specs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.24
+      - name: Compile integration tests
+        run: go test -tags=integration -c -o /tmp/integration.test ./integration
+      - name: Run offline read-only E2E specs against clientfake
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var in $(compgen -v FREEBOX_ || true); do
+            unset "${var}"
+          done
+          FREEBOX_E2E_CLIENT=fake /tmp/integration.test \
+            -ginkgo.v \
+            -ginkgo.fail-on-empty \
+            -ginkgo.fail-on-pending \
+            -ginkgo.label-filter='read-only && !http-transport' \
+            -ginkgo.json-report=/tmp/integration-offline-report.json
+          summary="$(jq '
+            .[0] as $suite
+            | [$suite.SpecReports[] | select(.LeafNodeType == "It")] as $all
+            | [
+                $all[]
+                | select(
+                    (((.ContainerHierarchyLabels // []) | flatten) + (.LeafNodeLabels // [])) as $labels
+                    | ($labels | index("read-only") != null) and ($labels | index("http-transport") == null)
+                  )
+              ] as $selected
+            | {
+                suite_succeeded: $suite.SuiteSucceeded,
+                selected: ($selected | length),
+                passed: ([$selected[] | select(.State == "passed")] | length),
+                failed: ([$all[] | select(.State == "failed")] | length),
+                skipped: ([$selected[] | select(.State == "skipped")] | length),
+                runtime_skipped: ([$all[] | select(.State == "skipped" and (.NumAttempts // 0) > 0)] | length),
+                pending: ([$all[] | select(.State == "pending")] | length)
+              }
+          ' /tmp/integration-offline-report.json)"
+          printf 'Offline E2E report summary:\n%s\n' "${summary}"
+          printf '%s\n' "${summary}" | jq -e '
+            .suite_succeeded == true
+            and .failed == 0
+            and .skipped == 0
+            and .runtime_skipped == 0
+            and .pending == 0
+            and .passed == .selected
+            and .passed >= 28
+          ' > /dev/null

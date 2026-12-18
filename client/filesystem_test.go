@@ -3,9 +3,11 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -243,72 +245,384 @@ var _ = Describe("filesystem", func() {
 			dirPath       = "path/to/dir"
 			dirPathBase64 = "cGF0aC90by9kaXI="
 		)
-		returnedFiles := new([]types.FileInfo)
-		JustBeforeEach(func(ctx SpecContext) {
-			*returnedFiles, *returnedErr = freeboxClient.ListFiles(ctx, dirPath)
+		var (
+			cancelBefore bool
+			breakAfter   int
+			cancelAfter  int
+
+			files []types.FileInfo
+			errs  []error
+		)
+		lsPath := fmt.Sprintf("/api/%s/fs/ls/%s", version, dirPathBase64)
+		respondPage := func(query, cursor string, names ...string) http.HandlerFunc {
+			entries := make([]string, 0, len(names))
+			for _, name := range names {
+				entries = append(entries, fmt.Sprintf(`{"type": "file", "name": %q}`, name))
+			}
+			result := fmt.Sprintf(`{"entries": [%s]}`, strings.Join(entries, ","))
+			if cursor != "" {
+				result = fmt.Sprintf(`{"entries": [%s], "cursor": %q}`, strings.Join(entries, ","), cursor)
+			}
+
+			return ghttp.CombineHandlers(
+				ghttp.VerifyRequest(http.MethodGet, lsPath, query),
+				verifyAuth(*sessionToken),
+				ghttp.RespondWith(http.StatusOK, fmt.Sprintf(`{"success": true, "result": %s}`, result)),
+			)
+		}
+		respondResult := func(result string) http.HandlerFunc {
+			return ghttp.CombineHandlers(
+				ghttp.VerifyRequest(http.MethodGet, lsPath, ""),
+				verifyAuth(*sessionToken),
+				ghttp.RespondWith(http.StatusOK, fmt.Sprintf(`{"success": true, "result": %s}`, result)),
+			)
+		}
+		pageRequests := func() int {
+			count := 0
+			for _, request := range server.ReceivedRequests() {
+				if request.URL.Path == lsPath {
+					count++
+				}
+			}
+
+			return count
+		}
+		names := func() []string {
+			result := make([]string, 0, len(files))
+			for _, file := range files {
+				result = append(result, file.Name)
+			}
+
+			return result
+		}
+		BeforeEach(func() {
+			cancelBefore, breakAfter, cancelAfter = false, 0, 0
+			files, errs = nil, nil
 		})
-		Context("default", func() {
+		JustBeforeEach(func(ctx SpecContext) {
+			listCtx, cancelList := context.WithCancel(ctx)
+			defer cancelList()
+			if cancelBefore {
+				cancelList()
+			}
+			for file, err := range freeboxClient.ListFiles(listCtx, dirPath) {
+				if err != nil {
+					errs = append(errs, err)
+
+					continue
+				}
+				files = append(files, file)
+				if len(files) == cancelAfter {
+					cancelList()
+				}
+				if len(files) == breakAfter {
+					break
+				}
+			}
+		})
+		Context("when the listing spans several pages and ends with an empty page", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest(http.MethodGet, lsPath, ""),
+						verifyAuth(*sessionToken),
+						ghttp.RespondWith(http.StatusOK, `{
+						"success": true,
+						"result": {
+							"entries": [
+								{"type": "file", "name": "foo.txt", "path": "cGF0aC90by9kaXIvZm9vLnR4dA==", "size": 1024, "index": 0, "link": false, "hidden": false, "modification": 1711657506, "mimetype": "text/plain", "parent": "cGF0aC90by9kaXI="}
+							],
+							"cursor": "eyJvZmZzZXQiOjF9+/="
+						}
+					}`),
+					),
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest(http.MethodGet, lsPath, "cursor=eyJvZmZzZXQiOjF9%2B%2F%3D"),
+						verifyAuth(*sessionToken),
+						ghttp.RespondWith(http.StatusOK, `{
+						"success": true,
+						"result": {
+							"entries": [
+								{"type": "dir", "name": "subdir", "path": "cGF0aC90by9kaXIvc3ViZGly", "size": 0, "index": 1, "link": false, "hidden": false, "modification": 1711657506, "mimetype": "", "parent": "cGF0aC90by9kaXI="}
+							],
+							"cursor": "c2"
+						}
+					}`),
+					),
+					respondPage("cursor=c2", ""),
+				)
+			})
+			It("should yield every file, passing each URL-encoded cursor after a question mark", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(files).To(Equal([]types.FileInfo{
+					{
+						Type:         "file",
+						Name:         "foo.txt",
+						Path:         "path/to/dir/foo.txt",
+						SizeBytes:    1024,
+						Index:        0,
+						Link:         false,
+						Hidden:       false,
+						Modification: 1711657506,
+						MimeType:     "text/plain",
+						Parent:       "path/to/dir",
+					},
+					{
+						Type:         "dir",
+						Name:         "subdir",
+						Path:         "path/to/dir/subdir",
+						SizeBytes:    0,
+						Index:        1,
+						Link:         false,
+						Hidden:       false,
+						Modification: 1711657506,
+						MimeType:     "",
+						Parent:       "path/to/dir",
+					},
+				}))
+				Expect(pageRequests()).To(Equal(3))
+			})
+		})
+		Context("when the listing fits in one page", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondPage("", "", "a", "b"))
+			})
+			It("should yield every file from a single request", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a", "b"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the last page carries an explicit null cursor", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondResult(`{"entries": [{"type": "file", "name": "a"}], "cursor": null}`))
+			})
+			It("should treat it as the end of the listing", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the directory is empty", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondPage("", ""))
+			})
+			It("should yield nothing", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(files).To(BeEmpty())
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the device lists the directory itself and its parent", func() {
+			BeforeEach(func() {
+				// Captured from fs/ls on API 16.1: "." and ".." come back as
+				// ordinary entries, ahead of the entries of the directory.
+				server.AppendHandlers(respondResult(`{
+					"entries": [
+						{"type": "dir", "index": 0, "link": false, "modification": 1796826236, "hidden": true, "mimetype": "inode/directory", "name": ".", "path": "L0Rpc3F1ZQ==", "size": 4096},
+						{"type": "dir", "index": 1, "link": false, "modification": 1767222002, "hidden": true, "mimetype": "inode/directory", "name": "..", "path": "Lw==", "size": 60},
+						{"type": "dir", "index": 2, "link": false, "modification": 1738194665, "hidden": true, "mimetype": "inode/directory", "name": ".fbxgrabberd", "path": "L0Rpc3F1ZS8uZmJ4Z3JhYmJlcmQ=", "size": 4096},
+						{"type": "file", "index": 3, "link": false, "modification": 1738194665, "hidden": false, "mimetype": "text/plain", "name": "notes.txt", "path": "L0Rpc3F1ZS9ub3Rlcy50eHQ=", "size": 12}
+					]
+				}`))
+			})
+			It("should yield the entries of the directory only", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{".fbxgrabberd", "notes.txt"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when a dotfile is a real entry of the directory", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondPage("", "", ".hidden.txt", ".thumbs", "a.txt"))
+			})
+			It("should yield every one of them", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{".hidden.txt", ".thumbs", "a.txt"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the page holds nothing but the directory itself and its parent", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(respondResult(`{"entries": [
+					{"type": "dir", "hidden": true, "name": ".", "size": 4096},
+					{"type": "dir", "hidden": true, "name": "..", "size": 60}
+				]}`))
+			})
+			It("should yield nothing", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(files).To(BeEmpty())
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the first page carries only the dot entries", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					respondResult(`{"entries": [{"type": "dir", "hidden": true, "name": "."}], "cursor": "c1"}`),
+					respondPage("cursor=c1", "", "a", "b"),
+				)
+			})
+			It("should yield the entries of the next page", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a", "b"}))
+				Expect(pageRequests()).To(Equal(2))
+			})
+		})
+		Context("when the caller breaks out of the loop", func() {
+			BeforeEach(func() {
+				breakAfter = 1
+				server.AppendHandlers(
+					respondPage("", "c1", "a", "b"),
+					respondPage("cursor=c1", "", "c"),
+				)
+			})
+			It("should not request another page", func() {
+				Expect(errs).To(BeEmpty())
+				Expect(names()).To(Equal([]string{"a"}))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the context is canceled between pages", func() {
+			BeforeEach(func() {
+				cancelAfter = 1
+				server.AppendHandlers(
+					respondPage("", "c1", "a"),
+					respondPage("cursor=c1", "", "b"),
+				)
+			})
+			It("should yield the context error once without requesting the next page", func() {
+				Expect(names()).To(Equal([]string{"a"}))
+				Expect(errs).To(HaveLen(1))
+				Expect(errs[0]).To(MatchError(context.Canceled))
+				Expect(pageRequests()).To(Equal(1))
+			})
+		})
+		Context("when the context is canceled before listing", func() {
+			BeforeEach(func() {
+				cancelBefore = true
+			})
+			It("should yield the context error without requesting a page", func() {
+				Expect(files).To(BeEmpty())
+				Expect(errs).To(HaveLen(1))
+				Expect(errs[0]).To(MatchError(context.Canceled))
+				Expect(pageRequests()).To(Equal(0))
+			})
+		})
+		Context("when a later page fails", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					respondPage("", "c1", "a"),
+					ghttp.CombineHandlers(
+						ghttp.VerifyRequest(http.MethodGet, lsPath, "cursor=c1"),
+						verifyAuth(*sessionToken),
+						ghttp.RespondWith(http.StatusOK, `{"success": false, "error_code": "internal_error", "msg": "boom"}`),
+					),
+				)
+			})
+			It("should yield the typed API error once and stop", func() {
+				Expect(names()).To(Equal([]string{"a"}))
+				Expect(errs).To(HaveLen(1))
+				var apiErr *client.APIError
+				Expect(errors.As(errs[0], &apiErr)).To(BeTrue())
+				Expect(apiErr.Code).To(Equal("internal_error"))
+				Expect(pageRequests()).To(Equal(2))
+			})
+		})
+		Context("when a page returns the cursor it was requested with", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					respondPage("", "c1", "a"),
+					respondPage("cursor=c1", "c1", "b"),
+				)
+			})
+			It("should yield one error naming the cursor without requesting it again", func() {
+				Expect(names()).To(Equal([]string{"a", "b"}))
+				Expect(errs).To(HaveLen(1))
+				Expect(errs[0]).To(MatchError(ContainSubstring(`cursor "c1"`)))
+				Expect(errs[0]).To(MatchError(ContainSubstring(`"path/to/dir"`)))
+				Expect(pageRequests()).To(Equal(2))
+			})
+		})
+		Context("when the cursors cycle back to an earlier one", func() {
+			BeforeEach(func() {
+				server.AppendHandlers(
+					respondPage("", "c1", "a"),
+					respondPage("cursor=c1", "c2", "b"),
+					respondPage("cursor=c2", "c1", "c"),
+				)
+			})
+			It("should yield one error naming the cursor without requesting it again", func() {
+				Expect(names()).To(Equal([]string{"a", "b", "c"}))
+				Expect(errs).To(HaveLen(1))
+				Expect(errs[0]).To(MatchError(ContainSubstring(`cursor "c1"`)))
+				Expect(pageRequests()).To(Equal(3))
+			})
+		})
+		for _, result := range []string{`{}`, `{"cursor": "c1"}`, `{"entries": null}`, `null`} {
+			Context(fmt.Sprintf("when the result %s has no entries list", result), func() {
+				BeforeEach(func() {
+					server.AppendHandlers(respondResult(result))
+				})
+				It("should yield an error once", func() {
+					Expect(files).To(BeEmpty())
+					Expect(errs).To(HaveLen(1))
+					Expect(errs[0]).To(MatchError(ContainSubstring(fmt.Sprintf("received no entries array in the files listed at %q", dirPath))))
+				})
+			})
+		}
+		for result, message := range map[string]string{
+			`{"entries": [{"name": "a"}, null]}`: `received a JSON "null" at "entries.1"`,
+			`[]`:                                 `received a JSON "array" at ""`,
+			`"files"`:                            `received a JSON "string" at ""`,
+			`42`:                                 `received a JSON "number" at ""`,
+			`{"entries": {}}`:                    `received a JSON "object" at "entries"`,
+			`{"entries": [1]}`:                   `received a JSON "number" at "entries`, // Go 1.25+ appends the index
+		} {
+			Context(fmt.Sprintf("when the result %s has the wrong shape", result), func() {
+				BeforeEach(func() {
+					server.AppendHandlers(respondResult(result))
+				})
+				It("should yield an error naming the location once", func() {
+					Expect(files).To(BeEmpty())
+					Expect(errs).To(HaveLen(1))
+					Expect(errs[0]).To(MatchError(ContainSubstring(message)))
+				})
+			})
+		}
+		Context("when the result is missing", func() {
 			BeforeEach(func() {
 				server.AppendHandlers(ghttp.CombineHandlers(
-					ghttp.VerifyRequest(http.MethodGet, fmt.Sprintf("/api/%s/fs/ls/%s", version, dirPathBase64)),
+					ghttp.VerifyRequest(http.MethodGet, lsPath, ""),
 					verifyAuth(*sessionToken),
-					ghttp.RespondWith(http.StatusOK, `{
-						"success": true,
-						"result": [
-							{"type": "file", "name": "foo.txt", "path": "cGF0aC90by9kaXIvZm9vLnR4dA==", "size": 1024, "index": 0, "link": false, "hidden": false, "modification": 1711657506, "mimetype": "text/plain", "parent": "cGF0aC90by9kaXI="},
-							{"type": "dir",  "name": "subdir",  "path": "cGF0aC90by9kaXIvc3ViZGly",     "size": 0,    "index": 1, "link": false, "hidden": false, "modification": 1711657506, "mimetype": "",          "parent": "cGF0aC90by9kaXI="}
-						]
-					}`),
+					ghttp.RespondWith(http.StatusOK, `{"success": true}`),
 				))
 			})
-			It("should return the list of files", func() {
-				Expect(*returnedErr).ToNot(HaveOccurred())
-				Expect(*returnedFiles).To(HaveLen(2))
-				Expect((*returnedFiles)[0]).To(Equal(types.FileInfo{
-					Type:         "file",
-					Name:         "foo.txt",
-					Path:         "path/to/dir/foo.txt",
-					SizeBytes:    1024,
-					Index:        0,
-					Link:         false,
-					Hidden:       false,
-					Modification: 1711657506,
-					MimeType:     "text/plain",
-					Parent:       "path/to/dir",
-				}))
-				Expect((*returnedFiles)[1]).To(Equal(types.FileInfo{
-					Type:         "dir",
-					Name:         "subdir",
-					Path:         "path/to/dir/subdir",
-					SizeBytes:    0,
-					Index:        1,
-					Link:         false,
-					Hidden:       false,
-					Modification: 1711657506,
-					MimeType:     "",
-					Parent:       "path/to/dir",
-				}))
+			It("should yield an error once", func() {
+				Expect(files).To(BeEmpty())
+				Expect(errs).To(HaveLen(1))
 			})
 		})
-		Context("when the server returns an error", func() {
+		Context("when the directory does not exist", func() {
 			BeforeEach(func() {
 				server.AppendHandlers(ghttp.CombineHandlers(
-					ghttp.VerifyRequest(http.MethodGet, fmt.Sprintf("/api/%s/fs/ls/%s", version, dirPathBase64)),
+					ghttp.VerifyRequest(http.MethodGet, lsPath, ""),
 					verifyAuth(*sessionToken),
 					ghttp.RespondWith(http.StatusOK, `{"success":false,"error_code":"path_not_found","msg":"not found"}`),
 				))
 			})
-			It("should return an error", func() {
-				Expect(*returnedErr).ToNot(BeNil())
-				Expect(*returnedErr).To(Equal(client.ErrPathNotFound))
+			It("should yield ErrPathNotFound once", func() {
+				Expect(files).To(BeEmpty())
+				Expect(errs).To(HaveLen(1))
+				Expect(errs[0]).To(MatchError(client.ErrPathNotFound))
 			})
 		})
 		Context("when the server fails to respond", func() {
 			BeforeEach(func() {
 				server.Close()
 			})
-			It("should return an error", func() {
-				Expect(*returnedErr).ToNot(BeNil())
+			It("should yield an error once", func() {
+				Expect(files).To(BeEmpty())
+				Expect(errs).To(HaveLen(1))
 			})
 		})
 	})

@@ -3,18 +3,28 @@ name: integration
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Integration suite selection (read-only is safe by default; full-including-writes runs legacy mutating specs)"
+        type: choice
+        default: read-only
+        required: false
+        options:
+          - read-only
+          - full-including-writes
 
 jobs:
   test:
     runs-on: self-hosted
-    name: Run integration tests with mage
+    name: Run integration tests
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: 1.21
+          go-version: 1.24
       - name: Install Mage
         uses: magefile/mage-action@v3
         with:
@@ -22,11 +32,23 @@ jobs:
       - name: Install tooling
         run: mage install
       - name: Run tests
-        run: mage go:integration
         env:
+          SUITE: ${{ github.event_name == 'workflow_dispatch' && (inputs.suite || 'read-only') || 'read-only' }}
           FREEBOX_ENDPOINT: ${{ secrets.FREEBOX_ENDPOINT }}
           FREEBOX_VERSION: ${{ secrets.FREEBOX_VERSION }}
           FREEBOX_APP_ID: ${{ secrets.FREEBOX_APP_ID }}
           FREEBOX_TOKEN: ${{ secrets.FREEBOX_TOKEN }}
           FREEBOX_ROOT: ${{ secrets.FREEBOX_ROOT }}
-
+        run: |
+          case "${SUITE}" in
+            read-only)
+              go test -tags=integration ./integration -ginkgo.label-filter=read-only
+              ;;
+            full-including-writes)
+              mage go:integration
+              ;;
+            *)
+              echo "Unsupported suite selection: ${SUITE}" >&2
+              exit 1
+              ;;
+          esac
