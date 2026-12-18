@@ -4,8 +4,9 @@
 //
 // Construct a fake with [New], optionally passing constructor-only [Option]
 // values such as [WithClock], [WithAPIVersion], [WithPermissions],
-// [WithSystemInfo], or [WithErrorHook]. Seed additional state through the
-// Seed* fixture methods and inject transient or persistent failures with
+// [WithSystemInfo], [WithErrorHook], or [WithExpectedCredentials]. Seed
+// additional state through the Seed* fixture methods and inject transient or
+// persistent failures with
 // [Fake.SetErrorHook], [Fake.SetMethodError], and [Fake.SetMethodErrorOnce].
 // Error hooks intercept the 81 error-returning and iterator methods on
 // client.Client (including ListFiles); the 3 fluent setters (WithAppID,
@@ -17,7 +18,8 @@
 // transitions wherever practical, with the following deliberate simplifications:
 //
 //   - Offline auth & transport: Authorize and Login validate appID and
-//     privateToken in memory without network I/O or session expiry;
+//     privateToken in memory without network I/O or session expiry (optionally
+//     checking expected values when [WithExpectedCredentials] is supplied);
 //     WithHTTPClient stores the value without performing HTTP requests.
 //   - Synchronous task completion: Filesystem, download, and virtual disk
 //     tasks finish immediately rather than progressing through queued/running

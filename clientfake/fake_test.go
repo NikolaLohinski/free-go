@@ -134,6 +134,46 @@ var _ = Describe("Fake core, options, auth, and error hooks", func() {
 		Expect(fake.Logout(ctx)).To(Succeed())
 	})
 
+	It("validates expected credentials only when WithExpectedCredentials is configured", func(ctx SpecContext) {
+		fake := clientfake.New(clientfake.WithExpectedCredentials("expected-app", "expected-token"))
+
+		// Sentinel checks run before credential matching.
+		_, err := fake.Login(ctx)
+		Expect(err).To(Equal(client.ErrAppIDIsNotSet))
+
+		fake.WithAppID("wrong-app")
+		_, err = fake.Login(ctx)
+		Expect(err).To(Equal(client.ErrPrivateTokenIsNotSet))
+
+		// Wrong private token surfaces *client.APIError with Code "invalid_token".
+		fake.WithAppID("expected-app").WithPrivateToken("wrong-token")
+		_, err = fake.Login(ctx)
+		Expect(err).To(HaveOccurred())
+		var tokenErr *client.APIError
+		Expect(errors.As(err, &tokenErr)).To(BeTrue(), "expected *client.APIError for wrong token, got %q", err)
+		Expect(tokenErr.Code).To(Equal("invalid_token"))
+
+		// Wrong app ID surfaces *client.APIError with Code "invalid_token".
+		fake.WithAppID("wrong-app").WithPrivateToken("expected-token")
+		_, err = fake.Login(ctx)
+		Expect(err).To(HaveOccurred())
+		var appErr *client.APIError
+		Expect(errors.As(err, &appErr)).To(BeTrue(), "expected *client.APIError for wrong app ID, got %q", err)
+		Expect(appErr.Code).To(Equal("invalid_token"))
+
+		// Exact match succeeds.
+		fake.WithAppID("expected-app").WithPrivateToken("expected-token")
+		perms, err := fake.Login(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(perms.VM).To(BeTrue())
+
+		// Empty WithExpectedCredentials keeps default permissive login behavior.
+		permissive := clientfake.New(clientfake.WithExpectedCredentials("", ""))
+		permissive.WithAppID("any-app").WithPrivateToken("any-token")
+		_, err = permissive.Login(ctx)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
 	It("supports SeedAPIVersion, SeedPermissions, and SeedSystemInfo", func(ctx SpecContext) {
 		fake := clientfake.New()
 

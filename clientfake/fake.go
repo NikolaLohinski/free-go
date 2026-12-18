@@ -101,19 +101,31 @@ func WithErrorHook(hook ErrorHook) Option {
 	})
 }
 
+// WithExpectedCredentials configures expected credentials that [Fake.Login]
+// validates when non-empty. Leaving this option unset (or passing empty
+// strings) keeps [Fake.Login] accepting any non-empty app ID and private token.
+func WithExpectedCredentials(appID string, token types.PrivateToken) Option {
+	return optionFunc(func(f *Fake) {
+		f.expectedAppID = appID
+		f.expectedPrivateToken = token
+	})
+}
+
 // Fake is a stateful, concurrency-safe in-memory Freebox API client fake.
 type Fake struct {
 	mu    sync.RWMutex
 	clock func() time.Time
 
 	// Auth and client configuration.
-	appID        string
-	privateToken types.PrivateToken
-	httpClient   client.HTTPClient
-	loggedIn     bool
-	apiVersion   types.APIVersion
-	permissions  types.Permissions
-	systemInfo   types.SystemConfig
+	appID                string
+	privateToken         types.PrivateToken
+	expectedAppID        string
+	expectedPrivateToken types.PrivateToken
+	httpClient           client.HTTPClient
+	loggedIn             bool
+	apiVersion           types.APIVersion
+	permissions          types.Permissions
+	systemInfo           types.SystemConfig
 
 	// Error-injection hooks.
 	errorHook        ErrorHook
@@ -582,8 +594,9 @@ func (f *Fake) Authorize(ctx context.Context, _ types.AuthorizationRequest) (typ
 	return f.privateToken, nil
 }
 
-// Login validates that both app ID and private token are configured and returns
-// the fake session permissions.
+// Login validates that both app ID and private token are configured (and match
+// any credentials configured with [WithExpectedCredentials]) and returns the
+// fake session permissions.
 func (f *Fake) Login(ctx context.Context) (types.Permissions, error) {
 	if err := f.checkError(ctx, "Login"); err != nil {
 		return types.Permissions{}, err
@@ -598,6 +611,14 @@ func (f *Fake) Login(ctx context.Context) (types.Permissions, error) {
 
 	if f.privateToken == "" {
 		return types.Permissions{}, client.ErrPrivateTokenIsNotSet
+	}
+
+	if (f.expectedAppID != "" && f.appID != f.expectedAppID) ||
+		(f.expectedPrivateToken != "" && f.privateToken != f.expectedPrivateToken) {
+		return types.Permissions{}, &client.APIError{
+			Code:    "invalid_token",
+			Message: "invalid token",
+		}
 	}
 
 	f.loggedIn = true
